@@ -3,7 +3,7 @@
 > Progressive-disclosure entrypoint (<100 lines). Read this file first; follow `docs/AI-Map.md` for deeper specs and architecture.
 
 ## 1. System Identity
-- **Name**: NeoAgent Studio v3.5 — Agentic Engineering Platform (DeepSeek Reasoning-Action Harness × Closed-Loop Delivery × Harness L1-L7)
+- **Name**: NeoAgent Studio v3.5 — Agentic Engineering Platform (Reasoning-Action Harness × Closed-Loop Delivery × Governed Review Protocol × Harness L1-L7)
 - **Runtime**: Python >= 3.11 (Zero-dependency control plane & Studio desktop app; optional LangGraph/FastAPI/Docker data plane)
 - **Four User Surfaces**:
   - `neo` / `neoagent` — NeoAgent CLI, streaming terminal agent (`neoagent/cli/main.py`)
@@ -12,16 +12,17 @@
   - `neoagent-mcp` / `neoagent-server` — JSON-RPC 2.0 MCP Server & FastAPI Webhook Server
 
 ## 2. Module Topology
-- `neoagent/core/` — DeepSeek `<think>` stream splitter, inter-turn CoT folding, parallel tool executor, SmartRouter, 3-tier memory, sandbox
+- `neoagent/core/` — `<think>` stream splitter, inter-turn CoT folding, parallel tool executor, SmartRouter, 3-tier memory, sandbox
 - `neoagent/skills/` — 3-Tier progressive `SKILL.md` registry, dynamic stage/language router, Harness F1-F4 validator, outbound DLP redactor
 - `neoagent/devops/` — Closed-loop engine (`INTAKE -> BUILD -> REVIEW <-> FIX -> PIPELINE <-> FIX -> RELEASE -> OBSERVE -> LEARN`), Harness L1-L7 (`harness.py`), DLP (`privacy.py`)
+- `neoagent/devops/review/` — Governed Review Protocol: change attribution (introduced / carried-over / fixed), evidence grounding of LLM findings, rule catalog with public citations, security / scope / contract / test-evidence reviewers, independence attestation, per-round review record (see `docs/REVIEW_PROTOCOL.md`)
 - `neoagent/desktop/` — Embedded HTTP/SSE local control-plane + Studio UI (`static/`: sidebar · views · inspector, light/dark tokens) + cross-platform native window launcher
 - `desktop/` — Production Electron shell (`main.js`, `preload.js`, `electron-builder` packaging)
 - `neoagent/mcp/` — Model Context Protocol stdio server (`13` tools + `3` resources)
 
 ## 3. Non-Negotiable Harness Red Lines (L1-L7)
 1. **Context Ceiling (<40%)**: Keep active prompt in Smart Zone (`<=30%`); fold completed `<think>` traces and exchange state via `.neoagent-devops/artifacts/` files.
-2. **Generator-Evaluator Separation**: Coding agents NEVER mark their own findings fixed; independent reviewers inspect fresh `git diff`.
+2. **Generator-Evaluator Separation**: Coding agents NEVER mark their own findings fixed; independent reviewers inspect fresh `git diff`. Independence is *attested* per round (inputs digest + sessions), never assumed. A finding the fixer believes wrong is disputed with evidence (`DISPUTE <id>: ...`), not silently ignored; findings needing a business fact or design ruling escalate with a decision brief instead of being guessed at.
 3. **Anti-Cheat (`CRITICAL`)**: Never skip/xfail tests, delete assertions, inject `# noqa`, or lower coverage floors.
 4. **Zero Confidential Leakage**: Never commit secrets, workstation user paths, or internal organization identifiers (`neo-devops privacy-scan` must return `0`).
 
