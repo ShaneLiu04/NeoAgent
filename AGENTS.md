@@ -1,0 +1,37 @@
+# AGENTS.md — NeoAgent v3.5 AI-Native Repository Schema
+
+> Progressive-disclosure entrypoint (<100 lines). Read this file first; follow `docs/AI-Map.md` for deeper specs and architecture.
+
+## 1. System Identity
+- **Name**: NeoAgent Studio v3.5 — Agentic Engineering Platform (DeepSeek Reasoning-Action Harness × Closed-Loop Delivery × Harness L1-L7)
+- **Runtime**: Python >= 3.11 (Zero-dependency control plane & Studio desktop app; optional LangGraph/FastAPI/Docker data plane)
+- **Four User Surfaces**:
+  - `neo` / `neoagent` — NeoAgent CLI, streaming terminal agent (`neoagent/cli/main.py`)
+  - `neo-desktop` — NeoAgent Studio, iOS × Codex style desktop app + Electron shell (`neoagent/desktop/` & `desktop/`)
+  - `neo-devops` — Deterministic Closed-Loop DevOps & Harness L1-L7 CLI (`neoagent/cli/devops_cli.py`)
+  - `neoagent-mcp` / `neoagent-server` — JSON-RPC 2.0 MCP Server & FastAPI Webhook Server
+
+## 2. Module Topology
+- `neoagent/core/` — DeepSeek `<think>` stream splitter, inter-turn CoT folding, parallel tool executor, SmartRouter, 3-tier memory, sandbox
+- `neoagent/skills/` — 3-Tier progressive `SKILL.md` registry, dynamic stage/language router, Harness F1-F4 validator, outbound DLP redactor
+- `neoagent/devops/` — Closed-loop engine (`INTAKE -> BUILD -> REVIEW <-> FIX -> PIPELINE <-> FIX -> RELEASE -> OBSERVE -> LEARN`), Harness L1-L7 (`harness.py`), DLP (`privacy.py`)
+- `neoagent/desktop/` — Embedded HTTP/SSE local control-plane + Studio UI (`static/`: sidebar · views · inspector, light/dark tokens) + cross-platform native window launcher
+- `desktop/` — Production Electron shell (`main.js`, `preload.js`, `electron-builder` packaging)
+- `neoagent/mcp/` — Model Context Protocol stdio server (`13` tools + `3` resources)
+
+## 3. Non-Negotiable Harness Red Lines (L1-L7)
+1. **Context Ceiling (<40%)**: Keep active prompt in Smart Zone (`<=30%`); fold completed `<think>` traces and exchange state via `.neoagent-devops/artifacts/` files.
+2. **Generator-Evaluator Separation**: Coding agents NEVER mark their own findings fixed; independent reviewers inspect fresh `git diff`.
+3. **Anti-Cheat (`CRITICAL`)**: Never skip/xfail tests, delete assertions, inject `# noqa`, or lower coverage floors.
+4. **Zero Confidential Leakage**: Never commit secrets, workstation user paths, or internal organization identifiers (`neo-devops privacy-scan` must return `0`).
+
+## 4. Verification Commands
+```bash
+python -m ruff check neoagent tests
+python -m pytest tests -q
+python -m neoagent.cli.devops_cli privacy-scan
+python -m neoagent.cli.devops_cli harness-audit
+```
+
+## 5. Documentation Map
+- Full index: [`docs/AI-Map.md`](docs/AI-Map.md)
