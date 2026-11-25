@@ -20,7 +20,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Annotated, Any
 
-from typing_extensions import TypedDict
+try:
+    from typing_extensions import TypedDict
+except ImportError:  # control plane runs on the stdlib alone
+    from typing import TypedDict
 
 from ._compat import (
     AIMessage,

@@ -20,8 +20,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install linter & test runner
-        run: pip install pytest ruff pyyaml tiktoken
+      - name: Install linter & test runner (control plane itself needs no third-party packages)
+        run: pip install pytest ruff pyyaml
 
       - name: Quality gates (lint · tests · privacy DLP)
         env:

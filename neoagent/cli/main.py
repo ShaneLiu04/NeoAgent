@@ -22,14 +22,20 @@ if sys.platform == "win32":
     except (AttributeError, OSError):
         pass  # Older Python or restricted stdout
 
-from dotenv import load_dotenv
-from prompt_toolkit import PromptSession
-from prompt_toolkit.formatted_text import HTML
-from prompt_toolkit.styles import Style
-from rich.console import Console
-from rich.markdown import Markdown
-from rich.panel import Panel
-from rich.text import Text
+try:
+    from dotenv import load_dotenv
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.formatted_text import HTML
+    from prompt_toolkit.styles import Style
+    from rich.console import Console
+    from rich.markdown import Markdown
+    from rich.panel import Panel
+    from rich.text import Text
+except ImportError as exc:  # pragma: no cover - depends on installed extras
+    raise SystemExit(
+        f"`neo` needs the terminal-agent extra ({exc.name} is missing): pip install -e \".[agent]\"\n"
+        "neo-devops / neo-desktop / neoagent-mcp run without it."
+    ) from exc
 
 # Ensure .env is loaded from project root before config is cached
 _project_root = Path(__file__).resolve().parent.parent.parent

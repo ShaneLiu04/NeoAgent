@@ -21,8 +21,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-import tiktoken
-
 from ._compat import (
     BaseMessage,
     BaseModel,
@@ -173,6 +171,8 @@ class TokenCounter:
             self._encoder: Any = _OfflineTokenEncoder()
             return
         try:
+            import tiktoken
+
             if self.model_name:
                 self._encoder = tiktoken.encoding_for_model(self.model_name)
             else:

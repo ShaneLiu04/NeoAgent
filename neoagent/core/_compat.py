@@ -135,6 +135,26 @@ except ImportError:  # pragma: no cover - exercised in minimal CI envs
     def SettingsConfigDict(**kwargs: Any) -> dict[str, Any]:  # type: ignore[misc]
         return dict(kwargs)
 
+
+if not HAS_PYDANTIC_SETTINGS and HAS_PYDANTIC:
+    # pydantic present without pydantic-settings: resolve env vars, let pydantic coerce types.
+    class BaseSettings(BaseModel):  # type: ignore[no-redef]
+        model_config = {"populate_by_name": True, "extra": "ignore"}
+
+        def __init__(self, **kwargs: Any) -> None:
+            prefix = str(type(self).model_config.get("env_prefix", ""))
+            resolved = dict(kwargs)
+            for name, field in type(self).model_fields.items():
+                if name in resolved or (field.alias and field.alias in resolved):
+                    continue
+                for env_name in (field.alias, f"{prefix}{name}".upper()):
+                    if env_name and env_name in os.environ:
+                        resolved[field.alias or name] = os.environ[env_name]
+                        break
+            super().__init__(**resolved)
+
+elif not HAS_PYDANTIC_SETTINGS:
+
     def _cast_env(raw: str, hint: str, default: Any) -> Any:
         h = hint.lower()
         if isinstance(default, bool) or "bool" in h:
