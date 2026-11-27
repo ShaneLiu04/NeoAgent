@@ -15,10 +15,12 @@
 - `neoagent/core/` — `<think>` stream splitter, inter-turn CoT folding, parallel tool executor, SmartRouter, 3-tier memory, sandbox
 - `neoagent/skills/` — 3-Tier progressive `SKILL.md` registry, dynamic stage/language router, Harness F1-F4 validator, outbound DLP redactor
 - `neoagent/devops/` — Closed-loop engine (`INTAKE -> BUILD -> REVIEW <-> FIX -> PIPELINE <-> FIX -> RELEASE -> OBSERVE -> LEARN`), Harness L1-L7 (`harness.py`), DLP (`privacy.py`)
-- `neoagent/devops/review/` — Governed Review Protocol: change attribution (introduced / carried-over / fixed), evidence grounding of LLM findings, rule catalog with public citations, security / scope / contract / test-evidence reviewers, independence attestation, per-round review record (see `docs/REVIEW_PROTOCOL.md`)
+- `neoagent/devops/blueprint/` — Spec-to-Code Blueprint: AST-grounded EARS `spec.md`, multi-option `design.md` with 6-part contracts & `TC-*` table, zero-placeholder `tasks.md` DAG, independent `G1–G15`/`P1–P6`/`S-D-C` phase gates, artifact-state router, and Red/Green isolated subagent TDD controller (see `docs/BLUEPRINT_AND_STANDARDS.md`)
+- `neoagent/devops/standards/` — 3-Layer Coding Standards Quality Stack compiler (5D Clean-Code Floor + 7-Rung Minimal-Code Ladder + 9-language guardrails) and deterministic `CleanCodeReviewer`
+- `neoagent/devops/review/` — Governed Review Protocol: change attribution (introduced / carried-over / fixed), evidence grounding of LLM findings, rule catalog with public citations, security / scope / contract / test-evidence / S-D-C reviewers, independence attestation, per-round review record (see `docs/REVIEW_PROTOCOL.md`)
 - `neoagent/desktop/` — Embedded HTTP/SSE local control-plane + Studio UI (`static/`: sidebar · views · inspector, light/dark tokens) + cross-platform native window launcher
 - `desktop/` — Production Electron shell (`main.js`, `preload.js`, `electron-builder` packaging)
-- `neoagent/mcp/` — Model Context Protocol stdio server (`13` tools + `3` resources)
+- `neoagent/mcp/` — Model Context Protocol stdio server (`16` tools + `3` resources)
 
 ## 3. Non-Negotiable Harness Red Lines (L1-L7)
 1. **Context Ceiling (<40%)**: Keep active prompt in Smart Zone (`<=30%`); fold completed `<think>` traces and exchange state via `.neoagent-devops/artifacts/` files.
