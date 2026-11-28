@@ -16,6 +16,7 @@
   <img alt="blueprint" src="https://img.shields.io/badge/blueprint%20gates-G1%E2%80%93G15%20%C2%B7%20P1%E2%80%93P6%20%C2%B7%20S%2FD%2FC-ff9f0a?style=flat-square" />
   <img alt="rules" src="https://img.shields.io/badge/review%20rules-60-ff453a?style=flat-square" />
   <img alt="deps" src="https://img.shields.io/badge/control%20plane-zero%20deps-e37bff?style=flat-square" />
+  <img alt="license" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-d73a49?style=flat-square" />
 </p>
 
 <p align="center">
@@ -30,7 +31,8 @@
   <a href="#-ai-devops-工程视角">工程视角</a> ·
   <a href="#-与开源方案的关系">开源对照</a> ·
   <a href="#-质量门禁">质量门禁</a> ·
-  <a href="#-路线图">路线图</a>
+  <a href="#-路线图">路线图</a> ·
+  <a href="#-许可证与使用条款">许可证</a>
 </p>
 
 <p align="center">
@@ -730,6 +732,30 @@ docs/              # 架构文档与展示素材
 | P1 | S/D/C 发现回流 Autopilot：越界改文件、接口缺失自动生成返工简报并重置到受影响阶段 | 蓝图与自愈闭环完全打通 |
 | P1 | policy-as-code 审批规则 · 回滚事件时间线与根因关联 | 合规可维护 · 缩短 MTTR |
 | P2 | in-toto / SLSA 出处声明 + SBOM · Studio 多用户 | 供应链合规 · 团队平台 |
+
+---
+
+## ✦ 许可证与使用条款
+
+NeoAgent Studio 采用 **[PolyForm Noncommercial License 1.0.0](LICENSE)**：源码公开可读，**仅允许非商业用途**。这是一种"源码可见、禁止商用"的许可证，**不是 OSI 认证的开源许可证**（OSI 定义的开源允许商业使用）。
+
+| 允许（非商业用途） | 禁止 |
+|---|---|
+| 阅读、学习、研究、个人与内部测试、爱好项目 | 任何商业用途：营利产品或服务、付费交付、对外收费的托管服务、把代码或衍生物纳入商业产品 |
+| 教育、科研、公益、医疗、环保与政府机构等非营利用途 | 删除或篡改版权声明与 `Required Notice`（即违反分发条件），或把本项目冒充为自己的作品发布 |
+| 修改，并以非商业目的分发修改版本 | 再授权：把许可转让或再授权给第三方 |
+
+- **分发时必须附带** [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)，且所有源文件的版权信息保持完整。版权行如下：
+
+  ```text
+  Required Notice: Copyright (c) 2026 NeoAgent Dev
+  ```
+
+- **违规后果：** 收到书面通知后 32 天内未停止违规并纠正，许可自动终止（见 LICENSE 的 *Violations* 条款）。
+- **商业授权：** 如需用于商业用途，请联系版权持有人 NeoAgent Dev，取得单独的书面商业许可。
+- **免责：** 软件按"原样"提供，不附带任何担保（见 LICENSE 的 *No Liability* 条款）。
+
+> 本节是对 LICENSE 原文的摘要。若与 LICENSE 有任何冲突，以 LICENSE 原文为准；本节不构成法律意见。
 
 ---
 
