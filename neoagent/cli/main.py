@@ -87,7 +87,10 @@ def _extract_parallel_topics(text: str) -> list[str] | None:
         if len(parts) >= 2:
             return parts
 
-    # Pattern 2: conjunctive list (e.g. "A、B 和 C")
+    # Pattern 2: conjunctive list (e.g. "比较 A、B 和 C"). Requires an explicit research/compare
+    # intent: a plain "fix parser.py, lexer.py and ast.py" must not fan out to paid sub-agents.
+    if not re.search(r"研究|分析|比较|对比|调研|\b(?:compare|research|contrast)\b", text, re.IGNORECASE):
+        return None
     m = re.search(
         r"([^,，、]{3,}?)(?:[,，、和与跟]|以及)([^,，、]{3,}?)(?:[,，、和与跟]|以及)([^,，、]{3,}?)",
         text,
@@ -239,11 +242,14 @@ async def interactive_chat():
 
                 from .devops_cli import run_cli
 
-                sub_argv = shlex.split(user_input)[1:] or ["status"]
                 try:
+                    # POSIX shlex would eat the backslashes of Windows paths.
+                    sub_argv = shlex.split(user_input, posix=(sys.platform != "win32"))[1:] or ["status"]
                     run_cli(sub_argv)
                 except SystemExit:
                     pass
+                except Exception as exc:  # noqa: BLE001 - a bad /devops line must not end the chat session
+                    console.print(f"[red]/devops failed: {exc}[/red]")
                 continue
 
             # ── Multi-agent orchestration (natural-language trigger) ──

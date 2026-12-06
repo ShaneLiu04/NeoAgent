@@ -42,13 +42,14 @@ from .deepseek_harness import (
 from .memory import MemoryManager, TokenCounter
 from .observability import get_observability
 from .provider import (
+    BudgetExceededError,
     SmartRouter,
     TokenBudget,
     create_budget,
     create_llm,
     get_model_info,
 )
-from .security import Capability, CapabilityToken
+from .security import CURRENT_CAPABILITY_TOKEN, Capability, CapabilityToken
 from .tools import get_all_tools
 from .tools.base import get_tool_metadata
 
@@ -68,6 +69,8 @@ except ImportError:  # pragma: no cover - lightweight CI fallback
         return list(left) + list(right)
 
 logger = logging.getLogger("neoagent.agent")
+
+DEFAULT_TOOL_TIMEOUT_SECONDS = 30.0
 
 
 # ── Agent State ────────────────────────────────────
@@ -223,10 +226,13 @@ class NeoAgent:
     _router: SmartRouter | None = None
     _app: Any = None
     _checkpointer: Any = None
+    _provider_name: str = ""
+    _thread_epochs: dict[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         cfg = get_config()
         prov = self.provider or cfg.llm.default_provider
+        self._provider_name = prov
         model = self.model or cfg.llm.default_model
         if self.capability_token is None:
             self.capability_token = CapabilityToken(granted=Capability.ALL)
@@ -294,14 +300,23 @@ class NeoAgent:
                     )
 
             t0 = time.perf_counter()
+            timeout_s = meta.timeout_seconds if meta is not None else DEFAULT_TOOL_TIMEOUT_SECONDS
+            ctx_token = CURRENT_CAPABILITY_TOKEN.set(agent_self.capability_token)
             try:
-                result = await tool.ainvoke(args)
+                # `ainvoke` goes straight to the coroutine, bypassing the sync wrapper's timeout.
+                result = await asyncio.wait_for(tool.ainvoke(args), timeout=timeout_s)
                 elapsed_ms = (time.perf_counter() - t0) * 1000
                 get_observability().record_tool_call(name, True, elapsed_ms, session_id=sid)
                 if isinstance(result, ToolMessage):
                     return result
                 return ToolMessage(
                     content=str(result) if result else " ",
+                    tool_call_id=tc_id,
+                )
+            except TimeoutError:
+                get_observability().record_tool_call(name, False, timeout_s * 1000, session_id=sid)
+                return ToolMessage(
+                    content=f"Error executing {name}: timed out after {timeout_s:g}s",
                     tool_call_id=tc_id,
                 )
             except Exception as exc:
@@ -312,6 +327,8 @@ class NeoAgent:
                     content=f"Error executing {name}: {exc}",
                     tool_call_id=tc_id,
                 )
+            finally:
+                CURRENT_CAPABILITY_TOKEN.reset(ctx_token)
 
         async def custom_tool_node(state: AgentState) -> dict[str, Any]:
             """Execute independent tool calls concurrently via asyncio.gather."""
@@ -356,7 +373,7 @@ class NeoAgent:
                 agent_self._memory.consolidator.on_prune(discarded)
                 if agent_self._memory.consolidator.should_consolidate():
                     cheap_llm = create_llm(
-                        provider=cfg.llm.default_provider,
+                        provider=agent_self._provider_name,
                         model=cfg.llm.cheap_model,
                     )
                     await agent_self._memory.consolidator.consolidate(cheap_llm)
@@ -409,14 +426,20 @@ class NeoAgent:
             assert agent_self._budget is not None
             try:
                 agent_self._budget.check_and_reserve(estimated_input, 5000)
-            except Exception as budget_err:
-                logger.warning("Budget check failed: %s", budget_err)
+            except BudgetExceededError as budget_err:
+                # The budget is a hard cap: answer without calling the model again.
+                logger.warning("Budget exhausted for %s: %s", agent_self.session_id, budget_err)
+                state_updates.setdefault("messages", []).append(
+                    AIMessage(content=f"Stopping: the session budget is exhausted ({budget_err}).")
+                )
+                state_updates["turn_count"] = turn_count + 1
+                return state_updates
 
             assert agent_self._router is not None
             complexity = agent_self._router.classify(msgs_for_llm)
             if complexity.value == "simple" and cfg.llm.router_enabled:
                 cheap_llm = create_llm(
-                    provider=cfg.llm.default_provider,
+                    provider=agent_self._provider_name,
                     model=cfg.llm.cheap_model,
                 )
                 llm_bound = cheap_llm.bind_tools(tools)
@@ -465,7 +488,12 @@ class NeoAgent:
     ) -> AsyncIterator[AgentEvent]:
         """Stream agent response with real-time token delivery."""
         sid = session_id or self.session_id
-        config = {"configurable": {"thread_id": sid}}
+        # Each turn costs two graph steps (agent -> tools); LangGraph's default limit of 25 would
+        # abort with GraphRecursionError long before the graceful `max_turns` stop.
+        config = {
+            "configurable": {"thread_id": self._thread_id(sid)},
+            "recursion_limit": 2 * self.max_turns + 5,
+        }
 
         inputs: AgentState = {
             "messages": [HumanMessage(content=user_input)],
@@ -545,7 +573,7 @@ class NeoAgent:
     async def get_history(self, session_id: str | None = None) -> list[BaseMessage]:
         """Retrieve conversation history for a session."""
         sid = session_id or self.session_id
-        config = {"configurable": {"thread_id": sid}}
+        config = {"configurable": {"thread_id": self._thread_id(sid)}}
         try:
             state = await self._app.aget_state(config)
             if state and state.values:
@@ -554,8 +582,20 @@ class NeoAgent:
             logger.warning("Failed to retrieve history for %s: %s", sid, hist_err)
         return []
 
+    def _thread_id(self, sid: str) -> str:
+        epoch = self._thread_epochs.get(sid, 0)
+        return sid if epoch == 0 else f"{sid}::{epoch}"
+
     def reset_session(self, session_id: str | None = None) -> None:
-        """Clear conversation history for a session."""
+        """Clear conversation history for a session (the next turn starts an empty thread)."""
+        sid = session_id or self.session_id
+        old_thread = self._thread_id(sid)
+        self._thread_epochs[sid] = self._thread_epochs.get(sid, 0) + 1
+        # Drop the stored transcript too: it may hold secrets the user pasted before /clear.
+        if isinstance(self._app, _NativeAgentApp):
+            self._app._sessions.pop(old_thread, None)
+        elif self._checkpointer is not None and hasattr(self._checkpointer, "delete_thread"):
+            self._checkpointer.delete_thread(old_thread)
         self._budget = create_budget(self.model or get_config().llm.default_model)
 
 

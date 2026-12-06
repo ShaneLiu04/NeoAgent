@@ -25,12 +25,12 @@ import asyncio
 import logging
 import re
 import shutil
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from ..privacy import PrivacyPolicyConfig, redact_for_llm
+from ..proc import run_bounded, split_command
 from ..standards.stack import (
     CleanCodeCheck,
     QualityStackCompiler,
@@ -52,6 +52,9 @@ from .models import (
 from .router import BlueprintPhase, BlueprintWorkspace, detect_phase, select_next_ready_task
 
 logger = logging.getLogger(__name__)
+
+TASK_TEST_TIMEOUT_SECONDS = 60
+ACCEPTANCE_TIMEOUT_SECONDS = 120
 
 
 # ── 1. Complexity-Aware Model Tier Selector ───────────────────────────────────
@@ -328,17 +331,12 @@ class ScriptedTaskImplementer:
             return self.custom_outcomes[task.id]
 
         green_cmd = self.test_command or f"python -m pytest {' '.join(task.files_test)} -q"
-        green_out = "passed (verified)"
+        green_out = "scripted: not executed (no test_command configured)"
         if self.test_command:
-            proc = subprocess.run(
-                self.test_command,
-                cwd=str(repo_root),
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=60,
+            proc = run_bounded(
+                split_command(self.test_command), cwd=repo_root, timeout=TASK_TEST_TIMEOUT_SECONDS
             )
-            green_out = (proc.stdout + proc.stderr).strip()[-240:] or f"exit={proc.returncode}"
+            green_out = proc.output.strip()[-240:] or f"exit={proc.returncode}"
             if proc.returncode != 0:
                 return TaskExecutionOutcome(
                     task_id=task.id,
@@ -366,7 +364,11 @@ class ScriptedTaskImplementer:
         )
         ev = TDDEvidence(
             red_cmd=green_cmd,
-            red_output=f"1 failed as expected prior to `{task.id}` implementation",
+            red_output=(
+                f"1 failed as expected prior to `{task.id}` implementation"
+                if self.test_command
+                else f"scripted: RED step for `{task.id}` simulated, not executed"
+            ),
             green_cmd=green_cmd,
             green_output=green_out,
             refactor_note="Checked naming, early-return guards, and type annotations; no duplication remaining.",
@@ -547,19 +549,19 @@ class AcceptanceVerifier:
         cmd_ok = True
         cmd_out = "Verified via passing TDD task evidence"
         if acceptance_cmd.strip():
-            proc = subprocess.run(
-                acceptance_cmd,
-                cwd=str(repo_root),
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=120,
+            proc = run_bounded(
+                split_command(acceptance_cmd), cwd=repo_root, timeout=ACCEPTANCE_TIMEOUT_SECONDS
             )
             cmd_ok = proc.returncode == 0
-            cmd_out = (proc.stdout + proc.stderr).strip()[-200:] or f"exit={proc.returncode}"
+            cmd_out = proc.output.strip()[-200:] or f"exit={proc.returncode}"
 
+        # A requirement is met only when *every* task covering it passes (not just one of them).
+        covering: dict[str, list[TaskSpec]] = {}
+        for t in plan.tasks:
+            for r in t.covers_reqs:
+                covering.setdefault(r, []).append(t)
         passing_reqs = {
-            r for t in plan.tasks if t.status == TaskStatus.PASSING for r in t.covers_reqs
+            r for r, tasks in covering.items() if all(t.status == TaskStatus.PASSING for t in tasks)
         }
         cases: list[AcceptanceCase] = []
         idx = 1
@@ -583,7 +585,8 @@ class AcceptanceVerifier:
 
         core_ids = {r.id for r in spec.core_requirements()}
         covered_ok = {c.req_id for c in cases if c.status == "PASS"}
-        coverage = len(covered_ok) / len(core_ids) if core_ids else 1.0
+        # Nothing to accept is not a pass: an empty spec must never archive as GO.
+        coverage = len(covered_ok) / len(core_ids) if core_ids else 0.0
         any_fail = any(c.status != "PASS" for c in cases)
         minors = list(residual_minors or [])
 
@@ -634,18 +637,21 @@ def _parse_implementer_reply(
     green_session_id: str,
 ) -> TaskExecutionOutcome:
     status = ImplementerStatus.DONE
-    m_stat = re.search(
-        r"STATUS\s*:\s*(DONE_WITH_CONCERNS|NEEDS_CONTEXT|BLOCKED|DONE)",
+    # Models often echo the template ("STATUS: DONE | ... | BLOCKED") before answering, so the
+    # *last* line-anchored field wins, never the first textual occurrence.
+    stat_matches = re.findall(
+        r"^\s*(?:[-*]\s*)?\**STATUS\**\s*:\s*\**(DONE_WITH_CONCERNS|NEEDS_CONTEXT|BLOCKED|DONE)\b(?!\s*\|)",
         green_text or "",
-        re.IGNORECASE,
+        re.IGNORECASE | re.MULTILINE,
     )
-    if m_stat:
-        raw_st = m_stat.group(1).lower()
-        status = ImplementerStatus(raw_st)
+    if stat_matches:
+        status = ImplementerStatus(stat_matches[-1].lower())
 
     def _field(name: str, src: str, default: str = "") -> str:
-        m = re.search(rf"{name}\s*:\s*(.+)", src or "", re.IGNORECASE)
-        return m.group(1).strip() if m else default
+        found = re.findall(
+            rf"^\s*(?:[-*]\s*)?\**{name}\**\s*:\s*(.+)$", src or "", re.IGNORECASE | re.MULTILINE
+        )
+        return found[-1].strip() if found else default
 
     check = parse_clean_code_check(green_text or "")
     ev = TDDEvidence(

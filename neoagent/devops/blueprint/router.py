@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import enum
 import json
+import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,13 @@ from .models import (
     parse_markdown_gate_verdicts,
     parse_markdown_task_statuses,
 )
+
+_STATE_LOCKS: dict[str, threading.RLock] = {}
+_STATE_LOCKS_GUARD = threading.Lock()
+
+
+class BlueprintStateError(ValueError):
+    """Raised when ``blueprint-state.json`` is unreadable; never silently treated as empty."""
 
 
 class BlueprintPhase(str, enum.Enum):
@@ -106,6 +115,30 @@ class BlueprintWorkspace:
             self.state_path.is_file() or self.spec_path.is_file() or self.lite_path.is_file()
         )
 
+    @property
+    def _lock(self) -> threading.RLock:
+        key = os.path.normcase(str(self.dir.resolve()))
+        with _STATE_LOCKS_GUARD:
+            return _STATE_LOCKS.setdefault(key, threading.RLock())
+
+    def reset(self) -> None:
+        """Drop every artifact of a previous synthesis so a re-run never mixes tracks.
+
+        Without this a lite -> full re-run keeps the old ``lite.md`` (Spec/Design gates are then
+        skipped) and a full -> lite re-run keeps the old design (Plan Gate P2 fails forever).
+        """
+        with self._lock:
+            for p in (
+                self.spec_path,
+                self.lite_path,
+                self.design_path,
+                self.tasks_path,
+                self.traceability_path,
+                self.acceptance_path,
+                self.state_path,
+            ):
+                p.unlink(missing_ok=True)
+
     def save(
         self,
         *,
@@ -114,6 +147,20 @@ class BlueprintWorkspace:
         plan: TaskPlan | None = None,
         trace: TraceabilityMatrix | None = None,
         acceptance: AcceptanceReport | None = None,
+    ) -> dict[str, str]:
+        with self._lock:
+            return self._save_locked(
+                spec=spec, design=design, plan=plan, trace=trace, acceptance=acceptance
+            )
+
+    def _save_locked(
+        self,
+        *,
+        spec: SpecDocument | None,
+        design: DesignDocument | None,
+        plan: TaskPlan | None,
+        trace: TraceabilityMatrix | None,
+        acceptance: AcceptanceReport | None,
     ) -> dict[str, str]:
         self.dir.mkdir(parents=True, exist_ok=True)
         cur = self._read_raw_state()
@@ -137,9 +184,11 @@ class BlueprintWorkspace:
             cur["acceptance"] = acceptance.to_dict()
             self.acceptance_path.write_text(acceptance.to_markdown(), encoding="utf-8")
 
-        self.state_path.write_text(
-            json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8"
+        tmp = self.state_path.with_name(
+            f"{self.STATE_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
         )
+        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, self.state_path)
         written: dict[str, str] = {}
         for key, p in (
             ("spec", self.lite_path if (spec and spec.track == "lite") else self.spec_path),
@@ -195,9 +244,12 @@ class BlueprintWorkspace:
             return {}
         try:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
-            return {}
+        except json.JSONDecodeError as exc:
+            # Treating corruption as "empty" would make the next save() drop spec/design/trace.
+            raise BlueprintStateError(f"Corrupt {self.state_path.name}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise BlueprintStateError(f"{self.state_path.name} must contain a JSON object")
+        return data
 
 
 # ── Deterministic Phase Detection & Task Selection ───────────────────────────
@@ -212,9 +264,13 @@ def detect_phase(workspace: BlueprintWorkspace) -> BlueprintStatusSnapshot:
     design = workspace.load_design()
     plan = workspace.load_plan()
 
-    has_lite = workspace.lite_path.is_file() or (spec is not None and spec.track == "lite")
-    has_spec = workspace.spec_path.is_file() or has_lite or spec is not None
-    track = "lite" if has_lite else ("full" if has_spec else "uninitialized")
+    # The structured spec is authoritative for the track; stale Markdown files must not flip it.
+    if spec is not None:
+        has_spec = True
+        track = "lite" if spec.track == "lite" else "full"
+    else:
+        has_spec = workspace.spec_path.is_file() or workspace.lite_path.is_file()
+        track = "lite" if workspace.lite_path.is_file() else ("full" if has_spec else "uninitialized")
 
     if not has_spec or spec is None:
         return BlueprintStatusSnapshot(
@@ -348,7 +404,8 @@ def detect_phase(workspace: BlueprintWorkspace) -> BlueprintStatusSnapshot:
             gate_verdicts=gate_map,
         )
 
-    if not plan.acceptance_passed and not workspace.acceptance_path.is_file():
+    # Only a GO / CONDITIONAL_GO verdict completes the blueprint; a NO_GO report on disk does not.
+    if not plan.acceptance_passed:
         return BlueprintStatusSnapshot(
             phase=BlueprintPhase.ACCEPTANCE,
             track=track,

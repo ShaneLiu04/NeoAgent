@@ -9,6 +9,8 @@ CyberClaw is CLI-only. This server enables:
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import json
 import uuid
 from contextlib import asynccontextmanager
@@ -30,6 +32,22 @@ from ..core.config import get_config
 from ..core.observability import EventType, get_observability
 from ..core.tools.scheduler import get_scheduler
 from .devops_routes import create_devops_router
+
+
+def _api_key_ok(authorization: str, api_key: str) -> bool:
+    if not authorization.startswith("Bearer "):
+        return False
+    return hmac.compare_digest(authorization[7:].encode(), api_key.encode())
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
 
 # ── Request/Response Models ────────────────────────
 
@@ -135,25 +153,25 @@ def create_app() -> FastAPI:
     app.include_router(create_devops_router(_project_root))
 
     origins = [o.strip() for o in cfg.server.cors_origins.split(",") if o.strip()]
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=origins or ["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    if origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            # Browsers reject "*" with credentials; never pair a wildcard with cookies/auth.
+            allow_credentials="*" not in origins,
+            allow_methods=["GET", "POST", "DELETE"],
+            allow_headers=["Authorization", "Content-Type"],
+        )
 
-    # Optional API key middleware
+    # Optional API key middleware (HTTP only; the WebSocket route checks the key itself)
     @app.middleware("http")
     async def api_key_middleware(request: Request, call_next):
         if cfg.server.api_key:
             public_paths = {"/docs", "/openapi.json", "/health"}
-            if request.url.path not in public_paths:
-                auth = request.headers.get("Authorization", "")
-                if not auth.startswith("Bearer ") or auth[7:] != cfg.server.api_key:
-                    return JSONResponse(
-                        {"error": "Unauthorized"}, status_code=401
-                    )
+            if request.url.path not in public_paths and not _api_key_ok(
+                request.headers.get("Authorization", ""), cfg.server.api_key
+            ):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
         return await call_next(request)
 
     store = SessionStore()
@@ -241,6 +259,12 @@ def create_app() -> FastAPI:
     @app.websocket("/ws/{session_id}")
     async def websocket_endpoint(ws: WebSocket, session_id: str):
         """WebSocket for real-time bidirectional streaming."""
+        if cfg.server.api_key and not _api_key_ok(
+            ws.headers.get("Authorization", "") or f"Bearer {ws.query_params.get('token', '')}",
+            cfg.server.api_key,
+        ):
+            await ws.close(code=1008)
+            return
         await ws.accept()
 
         try:
@@ -287,6 +311,11 @@ def main():
     import uvicorn
 
     cfg = get_config()
+    if not _is_loopback(cfg.server.host) and not cfg.server.api_key:
+        raise SystemExit(
+            f"Refusing to listen on {cfg.server.host} without API_KEY: the API drives agents with "
+            "shell and file tools. Set API_KEY or bind SERVER_HOST=127.0.0.1."
+        )
     app = create_app()
 
     print(" NeoAgent Server v2.0.0")

@@ -23,6 +23,7 @@ from enum import Enum
 
 from .agent import NeoAgent
 from .config import get_config
+from .security import CURRENT_CAPABILITY_TOKEN, Capability, CapabilityToken
 
 
 class SubAgentRole(Enum):
@@ -150,6 +151,9 @@ class AgentOrchestrator:
             t for t in all_tools if getattr(t, "name", None) != "delegate_to_subagents"
         ]
 
+        # Inherit the delegating agent's token; a missing parent token means the most
+        # restrictive default, never Capability.ALL (delegation must not escalate privileges).
+        parent_token = CURRENT_CAPABILITY_TOKEN.get()
         agent = NeoAgent(
             provider=provider,
             model=task.model or self.default_model,
@@ -157,6 +161,9 @@ class AgentOrchestrator:
             session_id=f"subagent_{task.id}",
             tools=filtered_tools,
             router_enabled=False,
+            capability_token=CapabilityToken(
+                granted=parent_token.granted if parent_token is not None else Capability.READ_ONLY
+            ),
         )
 
         try:

@@ -53,16 +53,29 @@ async def _fire_job(task_id: str, description: str) -> None:
         except Exception as e:
             logger.error(f"Task callback error (task={task_id}): {e}")
 
-    # 3. Clean up one-shot tasks from tasks.json
+    # 3. Bookkeeping: one-shot tasks are removed after firing; recurring tasks stay listed (so
+    #    they can still be found and deleted) and honour `repeat_count`.
     try:
-        # Use the singleton's IO helpers if available, otherwise do it inline
         sched = get_scheduler()
         tasks = sched._read_tasks_json()
-        new_tasks = [t for t in tasks if t["id"] != task_id]
-        if len(new_tasks) < len(tasks):
-            sched._write_tasks_json(new_tasks)
-    except Exception:
-        pass
+        task = next((t for t in tasks if t.get("id") == task_id), None)
+        if task is None:
+            return
+        remaining = task.get("repeat_count")
+        if not task.get("repeat"):
+            done = True
+        elif isinstance(remaining, int) and remaining > 0:
+            task["repeat_count"] = remaining - 1
+            done = task["repeat_count"] == 0
+        else:
+            done = False  # repeats indefinitely
+        if done:
+            tasks = [t for t in tasks if t.get("id") != task_id]
+            if task.get("repeat"):
+                sched.remove_task(task_id)
+        sched._write_tasks_json(tasks)
+    except Exception as e:  # noqa: BLE001 - bookkeeping must never break the notification path
+        logger.warning(f"Scheduled-task bookkeeping failed (task={task_id}): {e}")
 
 
 class TaskScheduler:
@@ -102,18 +115,23 @@ class TaskScheduler:
     ) -> None:
         """Schedule a one-shot or recurring task."""
         if repeat:
+            # start_date: "every day at 09:00 starting next week" must not fire tomorrow.
             cron_map = {
-                "hourly": CronTrigger(minute=target_time.minute),
-                "daily": CronTrigger(hour=target_time.hour, minute=target_time.minute),
+                "hourly": CronTrigger(minute=target_time.minute, start_date=target_time),
+                "daily": CronTrigger(
+                    hour=target_time.hour, minute=target_time.minute, start_date=target_time
+                ),
                 "weekly": CronTrigger(
                     day_of_week=target_time.weekday(),
                     hour=target_time.hour,
                     minute=target_time.minute,
+                    start_date=target_time,
                 ),
                 "monthly": CronTrigger(
                     day=target_time.day,
                     hour=target_time.hour,
                     minute=target_time.minute,
+                    start_date=target_time,
                 ),
             }
             trigger = cron_map.get(repeat, DateTrigger(run_date=target_time))

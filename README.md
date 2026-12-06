@@ -9,7 +9,7 @@
 
 <p align="center">
   <img alt="python" src="https://img.shields.io/badge/python-3.11%2B-111114?style=flat-square&logo=python&logoColor=white" />
-  <img alt="tests" src="https://img.shields.io/badge/tests-155%20passed-34c759?style=flat-square" />
+  <img alt="tests" src="https://img.shields.io/badge/tests-218%20passed-34c759?style=flat-square" />
   <img alt="ruff" src="https://img.shields.io/badge/ruff-clean-0a84ff?style=flat-square" />
   <img alt="dlp" src="https://img.shields.io/badge/privacy--scan-CLEAN-34c759?style=flat-square" />
   <img alt="harness" src="https://img.shields.io/badge/governance-L1%E2%80%93L7-7c83ff?style=flat-square" />
@@ -157,7 +157,8 @@ flowchart LR
 
 | 指标 | 结果 | 怎么验证 |
 |---|---|---|
-| 自动化测试 | 155 通过，覆盖闭环端到端、需求蓝图与阶段门禁、三层代码规范栈、检视协议、评审与安全、技能注册表、Studio API / SSE、MCP | `pytest tests -q` |
+| 自动化测试 | 218 通过，覆盖闭环端到端、需求蓝图与阶段门禁、三层代码规范栈、检视协议、评审与安全、技能注册表、Studio API / SSE、MCP，以及全仓检视的 64 个安全与正确性回归用例 | `pytest tests -q` |
+| 全仓代码检视 | 11 个 Fatal、51 个 Major 全部修复并附回归测试；根因沉淀为可执行的 `.bug-patterns/checklist.md` —— [检视报告](docs/reviews/CODE_REVIEW_2026-12.md) | `pytest tests/test_code_review_hardening.py -q` |
 | 检视规则目录 | 60 条规则，覆盖安全（CWE）、Clean Code、Python 运行时陷阱与 S/D/C 三维契约合规，逐条带公开标准出处 | `neo-devops rules` |
 | 需求蓝图闸门 | Spec `G1–G9` · Design `G1–G15` · Plan `P1–P6` · S/D/C 合规，全部只读、可复跑；同一闸门 3 轮不过升级人类裁决 | `neo-devops gate <loop> --phase spec\|design\|plan\|sdc` |
 | 入口数量 | `neo-devops` 27 个子命令 · MCP 16 个工具 · Studio 全量 REST/SSE，三者共享同一引擎 | `neo-devops --help` |

@@ -9,7 +9,6 @@ Integrates ``api-test-debug`` discipline:
 from __future__ import annotations
 
 import re
-import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -17,6 +16,7 @@ from typing import Any
 
 from .config import PipelinePolicyConfig, PipelineStepConfig
 from .models import FailureKind
+from .proc import run_bounded
 
 TAIL_CHARS = 4_000
 
@@ -72,26 +72,9 @@ StepRunner = Callable[[PipelineStepConfig, Path], tuple[int, str, bool]]
 
 
 def default_step_runner(step: PipelineStepConfig, cwd: Path) -> tuple[int, str, bool]:
-    """Execute a step safely. List commands bypass the shell entirely."""
-    use_shell = isinstance(step.cmd, str)
-    try:
-        res = subprocess.run(
-            step.cmd,
-            cwd=cwd,
-            shell=use_shell,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=step.timeout,
-        )
-        return res.returncode, (res.stdout or "") + (res.stderr or ""), False
-    except subprocess.TimeoutExpired as exc:
-        raw_out = exc.stdout or b""
-        text_out = raw_out.decode("utf-8", "replace") if isinstance(raw_out, bytes) else raw_out
-        return 124, text_out or "", True
-    except OSError as exc:
-        return 127, f"Command execution failed (OSError): {exc}", False
+    """Execute a step with a hard timeout. List commands bypass the shell entirely."""
+    res = run_bounded(step.cmd, cwd=cwd, timeout=step.timeout, shell=isinstance(step.cmd, str))
+    return res.returncode, res.output, res.timed_out
 
 
 def execute_pipeline(

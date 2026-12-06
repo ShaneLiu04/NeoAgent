@@ -12,6 +12,7 @@ so the scheduler loop never stalls.
 from __future__ import annotations
 
 import logging
+import os
 import platform
 import subprocess
 import sys
@@ -22,20 +23,18 @@ logger = logging.getLogger("neoagent.notify")
 
 # ── Windows Toast via PowerShell (non-blocking) ──────────────────
 
-_POWERSHELL_TOAST_XML = """
+# The script is a constant: title/message arrive through environment variables and are
+# XML-escaped inside PowerShell. Interpolating them into the script text would let a reminder
+# such as "$(iwr ...|iex)" execute (double-quoted here-strings expand subexpressions).
+_TOAST_TITLE_ENV = "NEOAGENT_TOAST_TITLE"
+_TOAST_MESSAGE_ENV = "NEOAGENT_TOAST_MESSAGE"
+_POWERSHELL_TOAST_SCRIPT = """
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType=WindowsRuntime] | Out-Null
 
-$template = @"
-<toast>
-  <visual>
-    <binding template='ToastGeneric'>
-      <text>{title}</text>
-      <text>{message}</text>
-    </binding>
-  </visual>
-</toast>
-"@
+$title = [Security.SecurityElement]::Escape($env:NEOAGENT_TOAST_TITLE)
+$message = [Security.SecurityElement]::Escape($env:NEOAGENT_TOAST_MESSAGE)
+$template = "<toast><visual><binding template='ToastGeneric'><text>$title</text><text>$message</text></binding></visual></toast>"
 
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
 $xml.LoadXml($template)
@@ -59,16 +58,19 @@ def _strip_emoji(text: str) -> str:
 def _windows_powershell_toast(title: str, message: str) -> bool:
     """Try Windows 10/11 native toast via PowerShell."""
     try:
-        safe_title = _strip_emoji(title).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        safe_message = _strip_emoji(message).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        ps_code = _POWERSHELL_TOAST_XML.format(title=safe_title, message=safe_message)
-        # Write to a temp .ps1 file to avoid cmdline encoding issues with Unicode
         import tempfile
+
         with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False, encoding="utf-8") as f:
-            f.write(ps_code)
+            f.write(_POWERSHELL_TOAST_SCRIPT)
             ps_path = f.name
+        env = {
+            **os.environ,
+            _TOAST_TITLE_ENV: _strip_emoji(title),
+            _TOAST_MESSAGE_ENV: _strip_emoji(message),
+        }
         subprocess.Popen(
-            ["powershell", "-ExecutionPolicy", "Bypass", "-File", ps_path],
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path],
+            env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
@@ -101,11 +103,18 @@ def _windows_messagebox(title: str, message: str) -> bool:
 
 # ── macOS ────────────────────────────────────────────────────────
 
+_MACOS_NOTIFY_ARGV = (
+    "osascript",
+    "-e", "on run argv",
+    "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
+    "-e", "end run",
+)
+
 def _macos_notify(title: str, message: str) -> bool:
     try:
-        script = f'display notification "{message}" with title "{title}"'
+        # Text goes in as argv, never into the AppleScript source (no `do shell script` injection).
         subprocess.Popen(
-            ["osascript", "-e", script],
+            [*_MACOS_NOTIFY_ARGV, "--", message, title],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -120,7 +129,7 @@ def _macos_notify(title: str, message: str) -> bool:
 def _linux_notify(title: str, message: str) -> bool:
     try:
         subprocess.Popen(
-            ["notify-send", "--app-name=NeoAgent", title, message],
+            ["notify-send", "--app-name=NeoAgent", "--", title, message],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

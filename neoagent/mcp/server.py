@@ -20,10 +20,12 @@ from typing import Any
 from ..devops.config import load_devops_config
 from ..devops.engine import DevOpsEngine
 from ..devops.feedback import load_feedback_file, parse_feedback_payload
+from ..devops.ledger import LedgerError
 from ..devops.metrics import render_devops_metrics_markdown
 from ..devops.models import Mode, RiskTier
+from ..devops.release import ReleaseError
 from ..devops.reviewers import ReviewerBackendUnavailable, build_review_chain
-from ..devops.vcs import diff_against
+from ..devops.vcs import VcsError, diff_against
 from ..skills.registry import SkillRegistry, get_skill_registry
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -250,14 +252,26 @@ class MCPDevOpsServer:
 
     # ── JSON-RPC Request Dispatcher ───────────────────────────────────────────
 
-    def handle_request(self, request: dict[str, Any]) -> dict[str, Any] | None:
-        method = request.get("method", "")
-        req_id = request.get("id")
-        params = request.get("params") or {}
+    @staticmethod
+    def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
-        # Notifications have no `id` and expect no response frame
-        if req_id is None and method.startswith("notifications/"):
+    def handle_request(self, request: Any) -> dict[str, Any] | None:
+        if not isinstance(request, dict):
+            return self._rpc_error(None, -32600, "Invalid Request: expected a JSON object")
+        method = request.get("method")
+        req_id = request.get("id")
+        if not isinstance(method, str):
+            return self._rpc_error(req_id, -32600, "Invalid Request: 'method' must be a string")
+
+        # JSON-RPC 2.0: a request without an "id" member is a notification and gets no reply.
+        is_notification = "id" not in request
+        if is_notification:
             return None
+
+        params = request.get("params") or {}
+        if not isinstance(params, dict):
+            return self._rpc_error(req_id, -32602, "Invalid params: expected an object")
 
         try:
             if method == "initialize":
@@ -271,24 +285,28 @@ class MCPDevOpsServer:
             elif method == "tools/list":
                 result = {"tools": self.tool_definitions()}
             elif method == "tools/call":
-                result = self._call_tool(str(params.get("name", "")), params.get("arguments") or {})
+                args = params.get("arguments") or {}
+                if not isinstance(args, dict):
+                    return self._rpc_error(req_id, -32602, "Invalid params: 'arguments' must be an object")
+                result = self._call_tool_safely(str(params.get("name", "")), args)
             elif method == "resources/list":
                 result = {"resources": self.resource_definitions()}
             elif method == "resources/read":
                 result = self._read_resource(str(params.get("uri", "")))
             else:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": f"Method not found: {method}"},
-                }
+                return self._rpc_error(req_id, -32601, f"Method not found: {method}")
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
-        except Exception as exc:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32000, "message": str(exc)},
-            }
+        except Exception as exc:  # noqa: BLE001 - one bad request must never end the session
+            return self._rpc_error(req_id, -32603, f"Internal error: {type(exc).__name__}: {exc}")
+
+    def _call_tool_safely(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Tool failures are tool results (``isError``), not protocol errors (MCP spec)."""
+        try:
+            return self._call_tool(name, args)
+        except KeyError as exc:
+            return self._err_text(f"Missing required argument {exc} for tool '{name}'")
+        except (LedgerError, ReleaseError, VcsError, OSError, ValueError) as exc:
+            return self._err_text(f"{type(exc).__name__}: {exc}")
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         eng = self._engine()
@@ -360,6 +378,7 @@ class MCPDevOpsServer:
                 str(args["point"]),
                 str(args["by"]),
                 str(args.get("note", "")),
+                channel="mcp",
             )
             return self._ok_json(res.to_dict())
 
@@ -465,7 +484,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--root", default=".", help="Target repository root")
     parsed = parser.parse_args(argv)
 
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
 

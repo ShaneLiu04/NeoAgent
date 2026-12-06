@@ -5,8 +5,8 @@ from neoagent.core.memory import ShortTermMemory
 
 
 class TestShortTermMemoryRegression:
-    def test_prune_all_turns_when_everything_exceeds_limits(self):
-        """When all turns exceed max_turns, everything except system msgs should be discarded."""
+    def test_prune_keeps_latest_turn_even_when_it_exceeds_limits(self):
+        """The in-flight turn is never dropped: it holds the question being answered."""
         mem = ShortTermMemory(max_turns=1, max_tokens=10)
         msgs = [
             SystemMessage(content="sys"),
@@ -16,14 +16,14 @@ class TestShortTermMemoryRegression:
             AIMessage(content="Answer 2 also very long and definitely over the token limit"),
         ]
         kept, discarded = mem.prune(msgs)
-        # System message must be preserved
         assert any(isinstance(m, SystemMessage) for m in kept)
-        # All non-system messages should be discarded because even the most recent turn
-        # exceeds the tiny token budget.
         non_system_kept = [m for m in kept if not isinstance(m, SystemMessage)]
-        non_system_discarded = [m for m in discarded if not isinstance(m, SystemMessage)]
-        assert len(non_system_kept) == 0
-        assert len(non_system_discarded) == 4
+        assert [m.content for m in non_system_kept][0] == "Question 2"
+        assert len(non_system_kept) == 2
+        assert [m.content for m in discarded] == [
+            "Question 1",
+            "Answer 1 with a very long text that exceeds token limit easily",
+        ]
 
     def test_prune_keeps_only_recent_turns(self):
         mem = ShortTermMemory(max_turns=2, max_tokens=100_000)

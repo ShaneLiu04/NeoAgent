@@ -6,6 +6,7 @@ than probabilistic LLM self-assessments.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -115,11 +116,21 @@ class HealthSample:
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> HealthSample:
         try:
-            return cls(int(d["requests"]), float(d["error_rate"]), float(d["p95_ms"]))
-        except (KeyError, TypeError, ValueError) as exc:
+            sample = cls(int(d["requests"]), float(d["error_rate"]), float(d["p95_ms"]))
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ValueError(
                 f"Malformed canary health sample (expected requests/error_rate/p95_ms): {d!r}"
             ) from exc
+        # NaN compares False against every threshold, so a broken probe would read as healthy.
+        if not (
+            sample.requests >= 0
+            and math.isfinite(sample.error_rate)
+            and 0.0 <= sample.error_rate <= 1.0
+            and math.isfinite(sample.p95_ms)
+            and sample.p95_ms >= 0.0
+        ):
+            raise ValueError(f"Out-of-range canary health sample: {d!r}")
+        return sample
 
     def to_dict(self) -> dict[str, Any]:
         return {

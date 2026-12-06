@@ -12,6 +12,26 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+_UNTRACKED_MAX_BYTES = 256 * 1024
+_PYCACHE = "__pycache__"
+# Untracked *source* files are reviewed (a coder that never stages its new module must not
+# bypass review); tool-generated config and docs (devops.toml, scaffold, spec archives) are not.
+_UNTRACKED_CODE_SUFFIXES = frozenset(
+    {
+        ".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".rs", ".java",
+        ".kt", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".rb", ".php", ".swift", ".scala",
+        ".sql", ".sh", ".ps1",
+    }
+)
+_UNTRACKED_NOISE_PREFIXES = (
+    ".neoagent-devops/",
+    ".pytest_cache/",
+    ".ruff_cache/",
+    ".mypy_cache/",
+    "node_modules/",
+    ".venv/",
+)
+
 
 class VcsError(Exception):
     """Raised when a git command fails."""
@@ -43,30 +63,90 @@ def is_git_repo(root: Path) -> bool:
         return False
 
 
+def _has_commit(root: Path, rev: str) -> bool:
+    try:
+        _run_git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}")
+        return True
+    except VcsError:
+        return False
+
+
+def _resolve_base(root: Path, base: str) -> str | None:
+    """Return a resolvable base revision, or ``None`` when the repository has no commits yet.
+
+    Raises instead of silently diffing against nothing: a wrong base would hide every
+    committed change from review.
+    """
+    if not _has_commit(root, "HEAD"):
+        return None
+    sibling = {"main": "master", "master": "main"}.get(base)
+    for cand in (base, f"origin/{base}", sibling, f"origin/{sibling}" if sibling else None):
+        if cand and _has_commit(root, cand):
+            return cand
+    raise VcsError(f"Base revision {base!r} not found; set [project].base_branch in devops.toml")
+
+
+def _untracked_files(root: Path) -> list[str]:
+    try:
+        out = _run_git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    except VcsError:
+        return []
+    paths = (p.replace("\\", "/") for p in out.split("\0") if p)
+    return [
+        p
+        for p in paths
+        if Path(p).suffix.lower() in _UNTRACKED_CODE_SUFFIXES
+        and not p.startswith(_UNTRACKED_NOISE_PREFIXES)
+        and f"/{_PYCACHE}/" not in f"/{p}"
+    ]
+
+
+def _untracked_file_diffs(root: Path) -> str:
+    """Synthesize ``new file`` diffs so files the coder created but never staged are reviewed."""
+    chunks: list[str] = []
+    for rel in _untracked_files(root):
+        path = root / rel
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > _UNTRACKED_MAX_BYTES:
+                continue
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if b"\0" in raw:
+            continue
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        body = "".join(f"+{ln}\n" for ln in lines)
+        chunks.append(
+            f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n"
+            f"@@ -0,0 +1,{len(lines)} @@\n{body}"
+        )
+    return "".join(chunks)
+
+
 def diff_against(root: Path, base: str = "main", context_lines: int = 3) -> str:
-    """Return unified diff combining base...HEAD commits and uncommitted worktree edits."""
+    """Return unified diff combining base...HEAD commits, worktree edits and untracked files."""
     ctx_flag = f"-U{max(0, context_lines)}"
-    try:
-        committed = _run_git(root, "diff", "--no-color", ctx_flag, f"{base}...HEAD")
-    except VcsError:
-        committed = ""
-    try:
-        worktree = _run_git(root, "diff", "--no-color", ctx_flag, "HEAD")
-    except VcsError:
-        worktree = _run_git(root, "diff", "--no-color", ctx_flag)
-    return committed + ("\n" if committed and worktree else "") + worktree
+    resolved = _resolve_base(root, base)
+    parts: list[str] = []
+    if resolved is not None:
+        parts.append(_run_git(root, "diff", "--no-color", ctx_flag, f"{resolved}...HEAD", "--"))
+        parts.append(_run_git(root, "diff", "--no-color", ctx_flag, "HEAD", "--"))
+    else:
+        parts.append(_run_git(root, "diff", "--no-color", ctx_flag, "--"))
+    parts.append(_untracked_file_diffs(root))
+    text = "\n".join(p.rstrip("\n") for p in parts if p.strip())
+    return f"{text}\n" if text else ""
 
 
 def changed_files(root: Path, base: str = "main") -> list[str]:
+    resolved = _resolve_base(root, base)
     names: list[str] = []
-    try:
-        names.extend(_run_git(root, "diff", "--name-only", f"{base}...HEAD").splitlines())
-    except VcsError:
-        pass
-    try:
-        names.extend(_run_git(root, "diff", "--name-only", "HEAD").splitlines())
-    except VcsError:
-        pass
+    if resolved is not None:
+        names.extend(_run_git(root, "diff", "--name-only", f"{resolved}...HEAD", "--").splitlines())
+        names.extend(_run_git(root, "diff", "--name-only", "HEAD", "--").splitlines())
+    else:
+        names.extend(_run_git(root, "diff", "--name-only", "--").splitlines())
+    names.extend(_untracked_files(root))
     return sorted({n.strip().replace("\\", "/") for n in names if n.strip()})
 
 

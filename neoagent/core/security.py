@@ -21,6 +21,7 @@ import operator as _op
 import os
 import tempfile
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -84,6 +85,13 @@ class CapabilityToken:
         return False
 
 
+#: Token of the agent whose tool call is currently executing. Tools that spawn sub-agents
+#: read it so a child is never granted more than its parent (no escalation via delegation).
+CURRENT_CAPABILITY_TOKEN: ContextVar[CapabilityToken | None] = ContextVar(
+    "neoagent_current_capability_token", default=None
+)
+
+
 # ── Safe Math Evaluator ────────────────────────────
 
 
@@ -94,6 +102,9 @@ class SafeEvaluator:
     This evaluator only allows literal values, arithmetic operators, and
     a small whitelist of math functions. Everything else raises an error.
     """
+
+    MAX_RESULT_BITS = 100_000  # ~30k decimal digits
+    MAX_SEQUENCE_LEN = 100_000
 
     SAFE_NODES: set[type[ast.AST]] = {
         ast.Expression, ast.Constant, ast.BinOp, ast.UnaryOp,
@@ -133,6 +144,22 @@ class SafeEvaluator:
         self._validate_node(tree)
         return self._exec_node(tree.body)
 
+    @staticmethod
+    def _check_operand_bounds(op: ast.operator, left: Any, right: Any) -> None:
+        """Reject operations whose *result* would pin the CPU or exhaust memory.
+
+        The AST whitelist makes the evaluator safe from code execution, not from
+        ``9**9**9`` or ``'a' * 10**12``, which would freeze the shared event loop.
+        """
+        if isinstance(op, ast.Pow) and isinstance(left, int) and isinstance(right, int):
+            if right > 0 and abs(left) > 1 and left.bit_length() * right > SafeEvaluator.MAX_RESULT_BITS:
+                raise ValueError("Exponent too large for safe evaluation")
+        if isinstance(op, ast.Mult):
+            for seq, count in ((left, right), (right, left)):
+                if isinstance(seq, (str, bytes, list, tuple)) and isinstance(count, int):
+                    if len(seq) * max(count, 0) > SafeEvaluator.MAX_SEQUENCE_LEN:
+                        raise ValueError("Sequence repetition too large for safe evaluation")
+
     def _validate_node(self, node: ast.AST) -> None:
         """Recursively validate that the AST only contains safe nodes."""
         if type(node) not in self.SAFE_NODES:
@@ -148,6 +175,7 @@ class SafeEvaluator:
             case ast.BinOp(left=left, op=op, right=right):
                 left_val = self._exec_node(left)
                 right_val = self._exec_node(right)
+                self._check_operand_bounds(op, left_val, right_val)
                 op_map = {
                     ast.Add: _op.add, ast.Sub: _op.sub, ast.Mult: _op.mul,
                     ast.Div: _op.truediv, ast.FloorDiv: _op.floordiv,

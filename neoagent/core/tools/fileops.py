@@ -12,7 +12,9 @@ Additional improvements:
 
 from __future__ import annotations
 
+import os
 import shutil
+import tempfile
 from pathlib import Path
 
 from ..config import get_config
@@ -29,10 +31,9 @@ def _resolve_safe(relative_path: str, must_exist: bool = False) -> Path:
     cfg = get_config()
     base = cfg.office_dir.resolve()
 
-    # Clean the path: strip leading slashes, normalize
-    cleaned = relative_path.lstrip("/").lstrip("\\").lstrip(".")
-    while cleaned.startswith("/") or cleaned.startswith("\\"):
-        cleaned = cleaned[1:]
+    # Strip leading separators only. Leading dots are part of real names (``.env``, ``.gitignore``);
+    # ``..`` escapes are caught by the resolved-path confinement check below.
+    cleaned = relative_path.lstrip("/\\")
 
     target = (base / cleaned).resolve()
 
@@ -126,15 +127,24 @@ async def write_file(filepath: str, content: str, mode: str = "w") -> str:
 
     if mode == "w":
         existed_before = target.exists()
-        # Create .bak backup if file exists
+        # Create .bak backup if file exists. A pre-planted `x.bak` symlink would redirect the
+        # copy outside the workspace, so refuse to follow it.
         if existed_before:
-            backup = target.with_suffix(target.suffix + ".bak")
+            backup = target.with_name(target.name + ".bak")
+            if backup.is_symlink():
+                return f"Error: refusing to overwrite symlinked backup {backup.name}"
             shutil.copy2(target, backup)
 
-        # Atomic write: write to temp file, then rename
-        tmp = target.with_suffix(target.suffix + ".tmp")
-        tmp.write_text(content, encoding="utf-8")
-        tmp.replace(target)
+        # Atomic write via a fresh O_EXCL temp file in the same directory (never follows an
+        # existing symlink, and concurrent writers never share a temp name), then rename.
+        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.replace(tmp_name, target)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
         action = "Overwritten (backup saved to .bak)" if existed_before else "Created"
     else:
         # Append mode
@@ -156,6 +166,12 @@ async def write_file(filepath: str, content: str, mode: str = "w") -> str:
 )
 async def delete_file(filepath: str) -> str:
     target = _resolve_safe(filepath, must_exist=True)
+    if target == get_config().office_dir.resolve():
+        return "Error: refusing to delete the workspace root."
+    link = get_config().office_dir.resolve() / filepath.lstrip("/\\")
+    if link.is_symlink():
+        link.unlink()  # remove the link itself, never the file it points to
+        return f"Deleted symlink: {filepath}"
     if target.is_dir():
         target.rmdir()
         return f"Deleted directory: {filepath}"

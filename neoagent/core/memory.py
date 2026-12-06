@@ -248,25 +248,22 @@ class ShortTermMemory:
         if total_turns <= self.max_turns and total_tokens <= self.max_tokens:
             return system_msgs + non_system, []
 
-        # Take turns from the end (most recent) until we hit limits
+        # Take turns from the end (most recent) until we hit limits. The latest turn is always
+        # kept: it holds the request being answered and its pending tool calls/results, and
+        # dropping it would leave the model with nothing but the system prompt.
         kept_turns: list[list[BaseMessage]] = []
         kept_tokens = 0
-        for turn in reversed(turns):
+        for idx, turn in enumerate(reversed(turns)):
             turn_tokens = self.token_counter.count_messages(turn)
-            if len(kept_turns) >= self.max_turns or kept_tokens + turn_tokens > self.max_tokens:
+            over = len(kept_turns) >= self.max_turns or kept_tokens + turn_tokens > self.max_tokens
+            if idx > 0 and over:
                 break
             kept_turns.insert(0, turn)
             kept_tokens += turn_tokens
 
-        # Determine discarded turns
-        kept_count = len(kept_turns)
         discarded: list[BaseMessage] = []
-        if kept_count == 0:
-            # All turns exceed limits — discard everything except system msgs
-            discarded = list(non_system)
-        else:
-            for turn in turns[:-kept_count]:
-                discarded.extend(turn)
+        for turn in turns[: len(turns) - len(kept_turns)]:
+            discarded.extend(turn)
 
         # Reconstruct
         kept_msgs: list[BaseMessage] = list(system_msgs)

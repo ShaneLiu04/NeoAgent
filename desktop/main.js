@@ -14,6 +14,7 @@ const path = require("path");
 
 let pyBackend = null;
 let mainWindow = null;
+let shuttingDown = false;
 
 function findFreePort() {
   return new Promise((resolve, reject) => {
@@ -32,6 +33,7 @@ function waitForHealth(url, timeoutMs = 15000) {
     const check = () => {
       http
         .get(`${url}/api/health`, (res) => {
+          res.resume();
           if (res.statusCode === 200) resolve();
           else retry();
         })
@@ -43,6 +45,29 @@ function waitForHealth(url, timeoutMs = 15000) {
     };
     check();
   });
+}
+
+function stopBackend() {
+  shuttingDown = true;
+  if (pyBackend) {
+    pyBackend.kill();
+    pyBackend = null;
+  }
+}
+
+function failAndQuit(message) {
+  if (shuttingDown) return;
+  stopBackend();
+  dialog.showErrorBox("NeoAgent Studio failed to start", String(message));
+  app.quit();
+}
+
+function isAppUrl(target, serverUrl) {
+  try {
+    return new URL(target).origin === new URL(serverUrl).origin;
+  } catch {
+    return false;
+  }
 }
 
 async function createStudioWindow() {
@@ -59,6 +84,12 @@ async function createStudioWindow() {
       stdio: "ignore",
     }
   );
+  // A missing interpreter (ENOENT) is emitted here; unhandled it crashes the main process.
+  pyBackend.on("error", (err) => failAndQuit(`Could not start the Python backend (${pyBin}): ${err.message}`));
+  pyBackend.on("exit", (code) => {
+    pyBackend = null;
+    if (!shuttingDown && !mainWindow) failAndQuit(`Python backend exited early (code ${code})`);
+  });
 
   const serverUrl = `http://127.0.0.1:${port}`;
   await waitForHealth(serverUrl);
@@ -79,14 +110,20 @@ async function createStudioWindow() {
     },
   });
 
-  await mainWindow.loadURL(serverUrl);
-
+  // Register navigation guards before any content loads: the window must only ever show
+  // the local Studio origin; http(s) links open in the system browser instead.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith("https://") || url.startsWith("http://")) {
-      shell.openExternal(url);
-    }
+    if (/^https?:\/\//.test(url) && !isAppUrl(url, serverUrl)) shell.openExternal(url);
     return { action: "deny" };
   });
+  mainWindow.webContents.on("will-navigate", (event, url) => {
+    if (!isAppUrl(url, serverUrl)) event.preventDefault();
+  });
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+  });
+
+  await mainWindow.loadURL(serverUrl);
 }
 
 ipcMain.handle("neoagent:pickWorkspace", async () => {
@@ -94,12 +131,12 @@ ipcMain.handle("neoagent:pickWorkspace", async () => {
   return res.canceled ? null : res.filePaths[0];
 });
 
-app.whenReady().then(createStudioWindow);
+app.whenReady().then(() => createStudioWindow().catch((err) => failAndQuit(err.message)));
 
 app.on("window-all-closed", () => {
-  if (pyBackend) {
-    pyBackend.kill();
-    pyBackend = null;
-  }
+  stopBackend();
   if (process.platform !== "darwin") app.quit();
 });
+
+// Cmd+Q on macOS skips `window-all-closed`; never leave the backend orphaned.
+app.on("will-quit", stopBackend);

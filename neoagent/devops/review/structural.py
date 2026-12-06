@@ -381,7 +381,7 @@ class WeakTestReviewer:
                 continue
             try:
                 tree = ast.parse(full.read_text(encoding="utf-8", errors="replace"), filename=rel)
-            except SyntaxError:
+            except (SyntaxError, ValueError):  # ValueError: NUL bytes in source
                 continue  # StaticASTReviewer already reports syntax errors
             for node in ast.walk(tree):
                 if (

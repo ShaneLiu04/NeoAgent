@@ -277,7 +277,8 @@ def parse_clean_code_check(text: str) -> CleanCodeCheck:
             continue
         sep = ":" if ":" in line else "："
         key, val = line.split(sep, 1)
-        norm_key = key.strip().lower().replace(" ", "_").replace("-", "_")
+        # Models answer with Markdown labels (`simplicity`: / **simplicity**:), as do our own briefs.
+        norm_key = key.strip().strip("`*_ ").lower().replace(" ", "_").replace("-", "_")
         target = _DIM_ALIASES.get(norm_key)
         if target and val.strip():
             fields[target] = val.strip()

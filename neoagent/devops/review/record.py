@@ -8,6 +8,7 @@ manager will eventually ask: *who looked at this, with what, and what became of 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -146,12 +147,16 @@ def write_record(
     rounds: list[dict[str, Any]] = []
     if json_path.is_file():
         try:
-            rounds = json.loads(json_path.read_text(encoding="utf-8")).get("rounds", [])
+            data = json.loads(json_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            rounds = []
+            data = {}
+        if isinstance(data, dict) and isinstance(data.get("rounds"), list):
+            rounds = [r for r in data["rounds"] if isinstance(r, dict)]
     rounds = [r for r in rounds if r.get("round") != summary["round"]] + [summary]
-    json_path.write_text(
+    tmp = json_path.with_name(f"{json_path.name}.{os.getpid()}.tmp")
+    tmp.write_text(
         json.dumps({"loop": loop.id, "rounds": rounds}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    os.replace(tmp, json_path)
     return name

@@ -70,10 +70,12 @@ class SandboxConfig(BaseSettings):
 class ServerConfig(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="", case_sensitive=False)
 
-    host: str = Field(default="0.0.0.0", alias="SERVER_HOST")
+    # Loopback by default: the API drives agents with shell/file tools. Exposing it on the
+    # network requires API_KEY (enforced at startup) and an explicit CORS allow-list.
+    host: str = Field(default="127.0.0.1", alias="SERVER_HOST")
     port: int = Field(default=8000, alias="SERVER_PORT")
     workers: int = Field(default=4, alias="SERVER_WORKERS")
-    cors_origins: str = Field(default="*", alias="SERVER_CORS_ORIGINS")
+    cors_origins: str = Field(default="", alias="SERVER_CORS_ORIGINS")
     api_key: str | None = Field(default=None, alias="API_KEY")
 
 

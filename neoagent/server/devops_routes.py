@@ -158,7 +158,7 @@ def create_devops_router(workspace_root: Path | None = None) -> APIRouter:
         eng = _eng()
         try:
             lp = eng.ledger.load(loop_id)
-            return eng.approve(lp, req.point, req.by, req.note).to_dict()
+            return eng.approve(lp, req.point, req.by, req.note, channel="api").to_dict()
         except (LedgerError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

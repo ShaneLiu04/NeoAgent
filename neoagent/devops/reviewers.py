@@ -26,6 +26,7 @@ import asyncio
 import json
 import math
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -54,38 +55,118 @@ class DiffLine:
     added: bool
 
 
-_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def parse_hunk_header(raw: str) -> tuple[int, int, int, int] | None:
+    """``@@ -a,b +c,d @@`` -> ``(a, b, c, d)``; an omitted count means 1."""
+    m = _HUNK_RE.match(raw)
+    if not m:
+        return None
+    old_cnt = int(m.group(2)) if m.group(2) is not None else 1
+    new_cnt = int(m.group(4)) if m.group(4) is not None else 1
+    return int(m.group(1)), old_cnt, int(m.group(3)), new_cnt
+
+
+def diff_path(header_value: str, prefix: str) -> str:
+    """Path from a ``---``/``+++`` header value; ``""`` for ``/dev/null``."""
+    p = header_value.split("\t", 1)[0].strip()
+    if len(p) >= 2 and p[0] == p[-1] == '"':
+        p = p[1:-1]
+    return "" if p == "/dev/null" else p.removeprefix(prefix)
+
+
+def scan_diff(diff_text: str) -> Iterator[tuple[str, str]]:
+    """Classify every line of a unified diff as ``(kind, raw_line)``.
+
+    Kinds: ``old`` / ``new`` (``---`` / ``+++`` file headers), ``hunk``, ``add`` / ``del`` /
+    ``ctx`` / ``eof`` (hunk content) and ``meta`` (``diff --git``, mode lines, ...).
+
+    Inside a hunk the ``@@`` line counts decide what a line is, so content that merely looks
+    like a header (a removed ``-- comment`` shows up as ``--- comment``, an added ``++i`` as
+    ``+++i``) is never mistaken for one. Outside hunks, header-less snippets are classified
+    leniently by prefix.
+    """
+    old_left = new_left = 0
+    for raw in diff_text.splitlines():
+        if old_left > 0 or new_left > 0:
+            if raw.startswith("+"):
+                new_left -= 1
+                yield "add", raw
+                continue
+            if raw.startswith("-"):
+                old_left -= 1
+                yield "del", raw
+                continue
+            if raw.startswith(" ") or raw == "":
+                old_left -= 1
+                new_left -= 1
+                yield "ctx", raw
+                continue
+            if raw.startswith("\\"):  # "\ No newline at end of file"
+                yield "eof", raw
+                continue
+            old_left = new_left = 0  # truncated hunk: resume header parsing
+        if raw.startswith("--- "):
+            yield "old", raw
+            continue
+        if raw.startswith("+++ "):
+            yield "new", raw
+            continue
+        hunk = parse_hunk_header(raw)
+        if hunk is not None:
+            _, old_left, _, new_left = hunk
+            yield "hunk", raw
+        elif raw.startswith("+"):
+            yield "add", raw
+        elif raw.startswith("-"):
+            yield "del", raw
+        elif raw.startswith(" "):
+            yield "ctx", raw
+        else:
+            yield "meta", raw
 
 
 def parse_diff(diff_text: str) -> list[DiffLine]:
+    """Parse a unified diff into added/removed lines.
+
+    Removed lines of a deleted file (``+++ /dev/null``) keep the old path instead of losing
+    their file, so deletions stay visible to the anti-cheat and contract reviewers.
+    """
     out: list[DiffLine] = []
-    cur_file = ""
+    old_file = new_file = ""
     new_ln = 0
-    for raw in diff_text.splitlines():
-        if raw.startswith("+++ "):
-            p = raw[4:].strip()
-            cur_file = "" if p == "/dev/null" else (p.removeprefix("b/"))
-            continue
-        if raw.startswith("--- "):
-            if not cur_file:
-                p = raw[4:].strip()
-                cur_file = p.removeprefix("a/")
-            continue
-        if raw.startswith("diff --git"):
-            cur_file = ""
-            continue
-        m = _HUNK_RE.match(raw)
-        if m:
-            new_ln = int(m.group(2))
-            continue
-        if raw.startswith("+") and not raw.startswith("+++"):
-            out.append(DiffLine(cur_file, new_ln, raw[1:], True))
+    for kind, raw in scan_diff(diff_text):
+        if kind == "meta" and raw.startswith("diff --git"):
+            old_file = new_file = ""
+        elif kind == "old":
+            old_file = diff_path(raw[4:], "a/")
+        elif kind == "new":
+            new_file = diff_path(raw[4:], "b/")
+        elif kind == "hunk":
+            new_ln = parse_hunk_header(raw)[2]  # type: ignore[index]
+        elif kind == "add":
+            out.append(DiffLine(new_file or old_file, new_ln, raw[1:], True))
             new_ln += 1
-        elif raw.startswith("-") and not raw.startswith("---"):
-            out.append(DiffLine(cur_file, 0, raw[1:], False))
-        elif raw.startswith(" "):
+        elif kind == "del":
+            out.append(DiffLine(new_file or old_file, 0, raw[1:], False))
+        elif kind == "ctx":
             new_ln += 1
     return out
+
+
+def diff_renames(diff_text: str) -> dict[str, str]:
+    """Map old path -> new path for every renamed/moved file in the diff."""
+    renames: dict[str, str] = {}
+    old_file = ""
+    for kind, raw in scan_diff(diff_text):
+        if kind == "old":
+            old_file = diff_path(raw[4:], "a/")
+        elif kind == "new":
+            new_file = diff_path(raw[4:], "b/")
+            if old_file and new_file and old_file != new_file:
+                renames[old_file] = new_file
+    return renames
 
 
 def is_test_file(path: str) -> bool:
@@ -153,7 +234,11 @@ _DIFF_RULES: list[_DiffRule] = [
     ),
     _DiffRule(
         "unsafe-deserialization",
-        re.compile(r"\bpickle\.loads?\s*\(|\byaml\.load\s*\([^)]*(?!Loader\s*=)"),
+        # The Loader check must be a lookahead at the "(": after a greedy [^)]* it never fails.
+        re.compile(
+            r"\bpickle\.loads?\s*\(|"
+            r"\byaml\.(?:unsafe_)?load\s*\((?![^\n]*\bLoader\s*=\s*(?:yaml\.)?C?SafeLoader\b)"
+        ),
         Severity.CRITICAL,
         "Unsafe deserialization via pickle or unguarded yaml.load (CWE-502)",
         "Use json.loads or yaml.safe_load on untrusted data.",
@@ -367,6 +452,18 @@ class StaticASTReviewer:
                     )
                 )
                 continue
+            except ValueError as bad_src:  # e.g. NUL bytes: not parseable, but must not abort the review
+                out.append(
+                    Finding(
+                        rule="python-syntax-error",
+                        message=f"Unparseable Python source in modified file: {bad_src}",
+                        severity=Severity.CRITICAL,
+                        file=rel_file,
+                        line=1,
+                        source=self.name,
+                    )
+                )
+                continue
 
             for node in ast.walk(tree):
                 lineno = getattr(node, "lineno", 0)
@@ -431,6 +528,9 @@ class StaticASTReviewer:
 # ── Layer 2: Repository Historical Bug-Pattern Reviewer & Self-Evolution ─────
 
 
+_DOC_SUFFIXES = (".md", ".markdown", ".rst", ".txt")
+
+
 class BugPatternReviewer:
     """Checks diffs against ``.bug-patterns/checklist.md`` (from bug-pattern-checker skill).
 
@@ -465,6 +565,9 @@ class BugPatternReviewer:
         findings: list[Finding] = []
         for dl in lines:
             if not dl.added or not dl.file or is_test_file(dl.file):
+                continue
+            # Patterns are code-level; documentation (the checklist included) quotes them as examples.
+            if dl.file.lower().endswith(_DOC_SUFFIXES):
                 continue
             for pat_id, sev, regex, msg in patterns:
                 if regex.search(dl.text):

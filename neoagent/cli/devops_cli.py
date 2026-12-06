@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 from ..devops.config import DEFAULT_DEVOPS_TOML, DEVOPS_CONFIG_NAME, load_devops_config
-from ..devops.engine import USAGE, DevOpsEngine, StepResult
+from ..devops.engine import GATE_FAILED, USAGE, DevOpsEngine, StepResult
 from ..devops.feedback import load_feedback_file
 from ..devops.harness import RepoScaffold
 from ..devops.ledger import AuditChainTamperedError, DevOpsLedger, LedgerError
@@ -197,7 +198,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
 
     acc_p = sub.add_parser("acceptance", help="Run black-box Acceptance (`AT-*`) from `spec.md` and archive clean specs")
     acc_p.add_argument("id")
-    acc_p.add_argument("--cmd", default="", dest="acceptance_cmd", help="Optional acceptance test command")
+    acc_p.add_argument("--cmd", default="", dest="acceptance_cmd", help="Optional acceptance test command (executed without a shell: no pipes, &&, or redirects)")
 
     std_p = sub.add_parser("standards", help="Compile 3-Layer Coding Standards Quality Stack for files & stage")
     std_p.add_argument("--files", nargs="*", default=[], help="Target source files for language inference")
@@ -259,14 +260,25 @@ def run_cli(argv: list[str] | None = None) -> int:
         ReleaseError,
         VcsError,
         ValueError,
-        FileNotFoundError,
+        KeyError,
+        OSError,
         ReviewerBackendUnavailable,
     ) as exc:
-        if args.json:
-            print(json.dumps({"code": USAGE, "error": str(exc)}, ensure_ascii=False))
-        else:
-            print(f"Error: {exc}", file=sys.stderr)
-        return USAGE
+        return _report_cli_error(args, exc)
+    except Exception as exc:  # noqa: BLE001 - --json consumers must always get JSON, never a traceback
+        if os.environ.get("NEO_DEBUG") == "1":
+            raise
+        return _report_cli_error(args, exc, unexpected=True)
+
+
+def _report_cli_error(args: argparse.Namespace, exc: BaseException, *, unexpected: bool = False) -> int:
+    msg = f"{type(exc).__name__}: {exc}" if unexpected else str(exc)
+    if args.json:
+        print(json.dumps({"code": USAGE, "error": msg}, ensure_ascii=False))
+    else:
+        hint = " (set NEO_DEBUG=1 for a traceback)" if unexpected else ""
+        print(f"Error: {msg}{hint}", file=sys.stderr)
+    return USAGE
 
 
 def _dispatch_command(args: argparse.Namespace, root: Path) -> int:
@@ -292,7 +304,8 @@ def _dispatch_command(args: argparse.Namespace, root: Path) -> int:
                 payload,
                 f"Harness F1-F4 Skill Validation: {passed_cnt}/{len(reports)} passed across {len(reg.roots)} root(s)",
             )
-            return 0
+            # Non-zero on failure so `neo-devops skills --validate` can gate CI.
+            return 0 if passed_cnt == len(reports) else GATE_FAILED
         if args.stage or args.files or args.query:
             matched = reg.recommend(
                 stage=args.stage, files=list(args.files), query=args.query, limit=10

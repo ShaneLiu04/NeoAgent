@@ -27,6 +27,11 @@ def _to_hours(seconds: float) -> float:
     return round(seconds / 3600.0, 2)
 
 
+def _is_dry_run_release(loop: LoopRecord) -> bool:
+    rel = loop.evidence.get("release")
+    return isinstance(rel, dict) and bool(rel.get("dry_run"))
+
+
 def compute_devops_metrics(
     loops: list[LoopRecord],
     *,
@@ -34,8 +39,10 @@ def compute_devops_metrics(
     chain_verified: bool | None = None,
 ) -> dict[str, Any]:
     by_id = {lp.id: lp for lp in loops}
-    shipped = [lp for lp in loops if _reached(lp, Stage.OBSERVE)]
-    rolled = [lp for lp in loops if _reached(lp, Stage.ROLLED_BACK)]
+    # DORA counts real deployments only; dry runs never touched an environment.
+    dry_runs = [lp for lp in loops if _is_dry_run_release(lp)]
+    shipped = [lp for lp in loops if _reached(lp, Stage.OBSERVE) and not _is_dry_run_release(lp)]
+    rolled = [lp for lp in loops if _reached(lp, Stage.ROLLED_BACK) and not _is_dry_run_release(lp)]
     released = shipped + [lp for lp in rolled if lp not in shipped]
 
     # 1. DORA Metrics
@@ -65,11 +72,12 @@ def compute_devops_metrics(
                 mttr_samples.append(max(0.0, t_fix - t_rel))
 
     deploys_per_week = None
-    if shipped:
+    if released:
         end_ts = now or max(lp.updated_at for lp in loops)
         # A one-day floor keeps a burst of same-hour releases from extrapolating to absurd rates.
         span_s = max(86400.0, end_ts - min(lp.created_at for lp in loops))
-        deploys_per_week = round(len(shipped) / (span_s / (7 * 86400)), 2)
+        # Deployment frequency counts every deployment, failed ones included (same base as CFR).
+        deploys_per_week = round(len(released) / (span_s / (7 * 86400)), 2)
 
     # 2. AI Engineering Companion Autonomy & Self-Heal Metrics
     reached_pipe = [lp for lp in loops if _reached(lp, Stage.PIPELINE)]
@@ -97,6 +105,7 @@ def compute_devops_metrics(
             "deploys_per_week": deploys_per_week,
             "change_failure_rate": round(cfr, 3) if cfr is not None else None,
             "mttr_hours_mean": _to_hours(mean(mttr_samples)) if mttr_samples else None,
+            "dry_run_releases": len(dry_runs),
         },
         "autonomy": {
             "avg_review_rounds": round(mean(lp.review_rounds for lp in reached_pipe), 2) if reached_pipe else None,

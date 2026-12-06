@@ -48,27 +48,52 @@ _VAGUE_WORDS_RE = re.compile(
     r"|足够快|性能好|体验好|尽快|适当|合理即可",
     re.IGNORECASE,
 )
+# A measurable threshold: a comparator *with* a number, a number *with* a unit, or Big-O.
+# A bare digit ("Given 2 users ... returns quickly") or a lone "=" is not a threshold.
 _NUMERIC_THRESHOLD_RE = re.compile(
-    r"(?:<=|>=|<|>|=|\b\d+(?:\.\d+)?\s*(?:ms|s|sec|mb|kb|gb|%|rps|qps|ops|items|lines|retries|bytes)\b|\bO\([^)]+\)|\b\d+\b)",
+    r"(?:(?:<=|>=|<|>|≤|≥|==)\s*\d"
+    r"|\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds?|minutes?|mb|kb|gb|%|rps|qps|ops|items|lines|retries|bytes|users)\b"
+    r"|\d+(?:\.\d+)?\s*(?:毫秒|秒|分钟|个|次)"
+    r"|\bO\([^)]+\))",
     re.IGNORECASE,
 )
 _EARS_SIGNAL_RE = re.compile(
     r"\b(?:shall|must)\b|必须|应当",
     re.IGNORECASE,
 )
-_GWT_SIGNAL_RE = re.compile(
-    r"(?:\bgiven\b.*\bwhen\b.*\bthen\b)|(?:前置.*触发.*预期)|(?:当.*时.*返回)",
-    re.IGNORECASE | re.DOTALL,
-)
 _PLACEHOLDER_RE = re.compile(
     r"\b(?:TBD|TODO|FIXME|implement\s+later|fill\s+in\s+details|similar\s+to\s+task\s+\w+|same\s+as\s+above)\b"
     r"|同上|见前文|待补充|以后实现",
     re.IGNORECASE,
 )
-_CRUD_BUNDLE_RE = re.compile(
-    r"(?:\bcreate\b.*\bread\b.*\bupdate\b.*\bdelete\b)|(?:增删改查)|(?:创建.*查询.*修改.*删除)",
-    re.IGNORECASE,
+
+
+def _kw(word: str) -> re.Pattern[str]:
+    return re.compile(rf"\b{word}\b" if word.isascii() else re.escape(word), re.IGNORECASE)
+
+
+# Ordered keyword sequences, matched with linear searches. The previous regexes chained greedy
+# wildcards between keywords and backtracked polynomially (seconds on a 2 KB requirement).
+_GWT_SEQUENCES = tuple(
+    tuple(_kw(w) for w in seq) for seq in (("given", "when", "then"), ("前置", "触发", "预期"), ("当", "时", "返回"))
 )
+_CRUD_SEQUENCES = tuple(
+    tuple(_kw(w) for w in seq)
+    for seq in (("create", "read", "update", "delete"), ("增删改查",), ("创建", "查询", "修改", "删除"))
+)
+
+
+def _in_order(text: str, sequences: tuple[tuple[re.Pattern[str], ...], ...]) -> bool:
+    for seq in sequences:
+        pos = 0
+        for pat in seq:
+            m = pat.search(text, pos)
+            if m is None:
+                break
+            pos = m.end()
+        else:
+            return True
+    return False
 _MULTI_RESPONSIBILITY_RE = re.compile(
     r"(?:\band\s+also\b|\bas\s+well\s+as\b|，并且负责|以及负责)",
     re.IGNORECASE,
@@ -168,7 +193,7 @@ class GranularityAnalyzer:
     def inspect(req: RequirementItem) -> list[GranularitySignal]:
         signals: list[GranularitySignal] = []
         txt = f"{req.title} {req.statement}"
-        if _CRUD_BUNDLE_RE.search(txt):
+        if _in_order(txt, _CRUD_SEQUENCES):
             signals.append(
                 GranularitySignal(
                     "G2-crud-bundle",
@@ -200,7 +225,7 @@ class GranularityAnalyzer:
     @staticmethod
     def split_crud_requirement(req: RequirementItem) -> list[RequirementItem]:
         """Mechanically split a bundled CRUD requirement into atomic EARS items preserving `source_ref`."""
-        if not _CRUD_BUNDLE_RE.search(f"{req.title} {req.statement}"):
+        if not _in_order(f"{req.title} {req.statement}", _CRUD_SEQUENCES):
             return [req]
         verbs = [
             ("Create", "create and validate a new resource record"),
@@ -258,7 +283,9 @@ class BlueprintPhaseGate:
         )
 
         # G2: Every FR/IFR has Given/When/Then acceptance criteria
-        missing_acc = [r.id for r in frs if not r.acceptance or not all(_GWT_SIGNAL_RE.search(a) for a in r.acceptance)]
+        missing_acc = [
+            r.id for r in frs if not r.acceptance or not all(_in_order(a, _GWT_SEQUENCES) for a in r.acceptance)
+        ]
         items.append(
             GateCheckItem(
                 "G2",
@@ -770,8 +797,9 @@ class BlueprintPhaseGate:
             declared_files.update(m.replace("\\", "/") for m in design.module_responsibilities)
         undeclared_touches: list[str] = []
         if diff_text and declared_files:
+            # Removed lines count too: deleting an undeclared file is a blast-radius change.
             for dl in parse_diff(diff_text):
-                if not dl.added or not dl.file:
+                if not dl.file:
                     continue
                 norm = dl.file.replace("\\", "/")
                 if norm.startswith((".neoagent-devops/", "docs/specs/", "docs/changes/")) or is_test_file(norm):

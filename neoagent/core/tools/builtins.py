@@ -109,7 +109,7 @@ async def calculator(expression: str) -> str:
     try:
         result = evaluator.evaluate(expression)
         return f"'{expression}' = {result}"
-    except ValueError as e:
+    except (ValueError, TypeError, ArithmeticError, MemoryError) as e:
         return f"Error evaluating '{expression}': {e}"
 
 
@@ -281,15 +281,18 @@ async def list_scheduled_tasks() -> str:
 async def delete_scheduled_task(task_id: str) -> str:
     tasks = _read_tasks()
     new_tasks = [t for t in tasks if t["id"] != task_id]
-    if len(new_tasks) == len(tasks):
-        return f"Task '{task_id}' not found."
-    _write_tasks(new_tasks)
+    listed = len(new_tasks) < len(tasks)
+    if listed:
+        _write_tasks(new_tasks)
 
+    # Always try the engine too: a job can outlive its tasks.json entry.
     try:
-        _get_scheduler().remove_task(task_id)
-    except Exception:
-        pass
+        removed_job = bool(_get_scheduler().remove_task(task_id))
+    except Exception:  # noqa: BLE001 - scheduler unavailable / not started
+        removed_job = False
 
+    if not listed and not removed_job:
+        return f"Task '{task_id}' not found."
     return f"Task '{task_id}' deleted."
 
 

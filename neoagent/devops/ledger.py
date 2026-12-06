@@ -16,16 +16,21 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from .models import RESUMABLE, TRANSITIONS, LoopRecord, Mode, RiskTier, Stage
 
 LEDGER_DIR_NAME = ".neoagent-devops"
-_LOOP_ID_RE = re.compile(r"^L\d{8}-\d{3,}$")
+_LOOP_ID_RE = re.compile(r"L\d{8}-\d{3,}")
 _GENESIS_HASH = "0" * 64
+_LOCK_TIMEOUT_SECONDS = 60.0
+_TAIL_CHUNK_BYTES = 64 * 1024
+# A rework sends the change back to BUILD: approvals given for the previous diff no longer apply.
+_DIFF_BOUND_APPROVALS = frozenset({"review", "release", "full_rollout"})
 
 
 class LedgerError(Exception):
@@ -49,6 +54,93 @@ def _compute_record_hash(prev_hash: str, payload: dict[str, Any]) -> str:
     return hashlib.sha256(f"{prev_hash}|{canonical}".encode()).hexdigest()
 
 
+def _lock_file(fh: IO[bytes]) -> None:
+    deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if time.monotonic() >= deadline:
+                raise LedgerError(f"Timed out waiting for ledger lock {fh.name}") from exc
+            time.sleep(0.02)
+
+
+def _unlock_file(fh: IO[bytes]) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+class _LedgerLock:
+    """Re-entrant lock serialising ledger writes across threads (Studio) and processes (CLI).
+
+    Loop-ID allocation and the hash chain are read-modify-write sequences; without it two
+    concurrent requests get the same loop ID or append events with the same ``prev_hash``.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._rlock = threading.RLock()
+        self._depth = 0
+        self._fh: IO[bytes] | None = None
+
+    def __enter__(self) -> _LedgerLock:
+        self._rlock.acquire()
+        try:
+            if self._depth == 0:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                fh = self._path.open("a+b")
+                try:
+                    _lock_file(fh)
+                except BaseException:
+                    fh.close()
+                    raise
+                self._fh = fh
+            self._depth += 1
+        except BaseException:
+            self._rlock.release()
+            raise
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._depth -= 1
+        if self._depth == 0 and self._fh is not None:
+            try:
+                _unlock_file(self._fh)
+            finally:
+                self._fh.close()
+                self._fh = None
+        self._rlock.release()
+
+
+_LOCKS: dict[str, _LedgerLock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _ledger_lock(ledger_dir: Path) -> _LedgerLock:
+    key = os.path.normcase(str(ledger_dir))
+    with _LOCKS_GUARD:
+        lock = _LOCKS.get(key)
+        if lock is None:
+            lock = _LOCKS[key] = _LedgerLock(ledger_dir / ".lock")
+        return lock
+
+
 class DevOpsLedger:
     def __init__(self, root: Path | str, now: Callable[[], float] = time.time) -> None:
         self.root = Path(root).resolve()
@@ -57,6 +149,7 @@ class DevOpsLedger:
         self.artifacts_dir = self.dir / "artifacts"
         self.events_path = self.dir / "events.jsonl"
         self._now = now
+        self._lock = _ledger_lock(self.dir)
 
     def init(self) -> None:
         self.loops_dir.mkdir(parents=True, exist_ok=True)
@@ -64,7 +157,7 @@ class DevOpsLedger:
         gi = self.dir / ".gitignore"
         if not gi.exists():
             # Keep loops/ and events.jsonl auditable in VCS; ignore bulky build logs
-            gi.write_text("artifacts/\nworktrees/\n", encoding="utf-8")
+            gi.write_text("artifacts/\nworktrees/\n.lock\n", encoding="utf-8")
 
     def create(
         self,
@@ -90,76 +183,91 @@ class DevOpsLedger:
 
         ts = self._now()
         day = time.strftime("%Y%m%d", time.localtime(ts))
-        seq = 1 + sum(1 for _ in self.loops_dir.glob(f"L{day}-*.json"))
-        loop = LoopRecord(
-            id=f"L{day}-{seq:03d}",
-            title=clean_title,
-            tier=tier,
-            mode=mode,
-            created_at=ts,
-            updated_at=ts,
-            parent_id=parent_id,
-            origin=origin,
-            spec_ref=spec_ref,
-            base=base,
-            files=list(files or []),
-            activated_skills=list(activated_skills or []),
-        )
-        loop.history.append(
-            {
-                "at": ts,
-                "from": None,
-                "to": Stage.INTAKE.value,
-                "reason": f"created ({origin})",
-                "actor": "neoagent-devops",
-            }
-        )
-        self.save(loop)
-        self.log_event(
-            loop,
-            "created",
-            tier=tier.value,
-            mode=mode.value,
-            parent=parent_id,
-            skills=loop.activated_skills,
-        )
+        with self._lock:
+            # max+1 (not count+1): deleting one loop file must never recycle a live ID.
+            seqs = [
+                int(p.stem.rsplit("-", 1)[1])
+                for p in self.loops_dir.glob(f"L{day}-*.json")
+                if _LOOP_ID_RE.fullmatch(p.stem)
+            ]
+            loop = LoopRecord(
+                id=f"L{day}-{max(seqs, default=0) + 1:03d}",
+                title=clean_title,
+                tier=tier,
+                mode=mode,
+                created_at=ts,
+                updated_at=ts,
+                parent_id=parent_id,
+                origin=origin,
+                spec_ref=spec_ref,
+                base=base,
+                files=list(files or []),
+                activated_skills=list(activated_skills or []),
+            )
+            loop.history.append(
+                {
+                    "at": ts,
+                    "from": None,
+                    "to": Stage.INTAKE.value,
+                    "reason": f"created ({origin})",
+                    "actor": "neoagent-devops",
+                }
+            )
+            self.save(loop)
+            self.log_event(
+                loop,
+                "created",
+                tier=tier.value,
+                mode=mode.value,
+                parent=parent_id,
+                skills=loop.activated_skills,
+            )
         return loop
 
     def path(self, loop_id: str) -> Path:
-        if not _LOOP_ID_RE.match(loop_id):
+        if not isinstance(loop_id, str) or not _LOOP_ID_RE.fullmatch(loop_id):
             raise LoopNotFound(f"Invalid loop ID (path traversal blocked): {loop_id!r}")
         target = (self.loops_dir / f"{loop_id}.json").resolve()
         if not target.is_relative_to(self.loops_dir.resolve()):
             raise LoopNotFound(f"Loop path escapes ledger: {loop_id!r}")
         return target
 
+    @staticmethod
+    def _read_record(p: Path) -> LoopRecord:
+        try:
+            return LoopRecord.from_dict(json.loads(p.read_text(encoding="utf-8")))
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            raise LedgerError(f"Corrupt loop file {p.name}: {exc}") from exc
+
     def load(self, loop_id: str) -> LoopRecord:
         p = self.path(loop_id)
         if not p.is_file():
             raise LoopNotFound(f"Loop not found: {loop_id}")
-        return LoopRecord.from_dict(json.loads(p.read_text(encoding="utf-8")))
+        return self._read_record(p)
 
     def save(self, loop: LoopRecord) -> None:
         self.init()
         loop.updated_at = self._now()
         p = self.path(loop.id)
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps(loop.to_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(tmp, p)
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        with self._lock:
+            tmp.write_text(
+                json.dumps(loop.to_dict(), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp, p)
 
     def list_all(self) -> list[LoopRecord]:
         if not self.loops_dir.is_dir():
             return []
         return [
-            LoopRecord.from_dict(json.loads(p.read_text(encoding="utf-8")))
+            self._read_record(p)
             for p in sorted(self.loops_dir.glob("L*.json"))
+            if _LOOP_ID_RE.fullmatch(p.stem)
         ]
 
     def artifact_dir(self, loop_id: str) -> Path:
-        if not _LOOP_ID_RE.match(loop_id):
+        if not isinstance(loop_id, str) or not _LOOP_ID_RE.fullmatch(loop_id):
             raise LoopNotFound(f"Invalid loop ID: {loop_id!r}")
         d = (self.artifacts_dir / loop_id).resolve()
         if not d.is_relative_to(self.artifacts_dir.resolve()):
@@ -214,14 +322,18 @@ class DevOpsLedger:
         self._apply_transition(loop, target, f"resumed by {by}: {note}".strip(), by)
         return loop
 
-    def approve(self, loop: LoopRecord, point: str, by: str, note: str = "") -> LoopRecord:
+    def approve(
+        self, loop: LoopRecord, point: str, by: str, note: str = "", channel: str = "cli"
+    ) -> LoopRecord:
         if not by.strip():
             raise LedgerError("Approval requires non-empty human sign-off ('by')")
         if loop.has_approval(point):
             return loop
-        loop.approvals.append({"point": point, "by": by, "at": self._now(), "note": note})
+        loop.approvals.append(
+            {"point": point, "by": by, "at": self._now(), "note": note, "channel": channel}
+        )
         self.save(loop)
-        self.log_event(loop, "approved", point=point, by=by, note=note)
+        self.log_event(loop, "approved", point=point, by=by, note=note, channel=channel)
         return loop
 
     def _apply_transition(
@@ -229,6 +341,8 @@ class DevOpsLedger:
     ) -> None:
         prev = loop.stage
         loop.stage = to
+        if to == Stage.BUILD and prev != Stage.INTAKE:
+            loop.approvals = [a for a in loop.approvals if a.get("point") not in _DIFF_BOUND_APPROVALS]
         loop.history.append(
             {
                 "at": self._now(),
@@ -250,36 +364,58 @@ class DevOpsLedger:
 
     # ── Hash-Chained Audit Trail ──────────────────────────────────────────────
 
+    def _last_event_line(self) -> bytes:
+        """Return the last non-empty line, reading only the file tail (O(1) per append)."""
+        with self.events_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            chunk = min(size, _TAIL_CHUNK_BYTES)
+            while True:
+                fh.seek(size - chunk)
+                lines = [ln for ln in fh.read(chunk).splitlines() if ln.strip()]
+                # The first line of a partial chunk may be truncated; trust it only at offset 0.
+                if len(lines) >= 2 or chunk == size:
+                    return lines[-1] if lines else b""
+                chunk = min(size, chunk * 4)
+
     def _last_event_hash(self) -> str:
         if not self.events_path.is_file():
             return _GENESIS_HASH
-        last_line = ""
-        with self.events_path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                if line.strip():
-                    last_line = line
+        last_line = self._last_event_line()
         if not last_line:
             return _GENESIS_HASH
         try:
-            obj = json.loads(last_line)
-            return str(obj.get("hash") or _GENESIS_HASH)
-        except json.JSONDecodeError:
-            return _GENESIS_HASH
+            return str(json.loads(last_line)["hash"])
+        except (json.JSONDecodeError, KeyError, TypeError) as exc:
+            # Re-anchoring to genesis would silently fork the chain after a torn write.
+            raise AuditChainTamperedError(
+                f"Last events.jsonl record is corrupt; refusing to extend the chain: {exc}"
+            ) from exc
 
     def log_event(self, loop: LoopRecord, kind: str, **data: Any) -> str:
         self.dir.mkdir(parents=True, exist_ok=True)
-        prev_hash = self._last_event_hash()
-        body: dict[str, Any] = {
-            "at": self._now(),
-            "loop": loop.id,
-            "kind": kind,
-            **data,
-        }
-        rec_hash = _compute_record_hash(prev_hash, body)
-        envelope = {**body, "prev_hash": prev_hash, "hash": rec_hash}
-        with self.events_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(envelope, ensure_ascii=False, default=str) + "\n")
+        with self._lock:
+            prev_hash = self._last_event_hash()
+            body: dict[str, Any] = {
+                "at": self._now(),
+                "loop": loop.id,
+                "kind": kind,
+                **data,
+            }
+            rec_hash = _compute_record_hash(prev_hash, body)
+            envelope = {**body, "prev_hash": prev_hash, "hash": rec_hash}
+            with self.events_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(envelope, ensure_ascii=False, default=str) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
         return rec_hash
+
+    def audit_chain_status(self) -> tuple[bool, int, str]:
+        """Non-raising variant for dashboards: a tampered chain must be reported, not crash them."""
+        try:
+            return self.verify_audit_chain()
+        except AuditChainTamperedError as exc:
+            return False, 0, str(exc)
 
     def verify_audit_chain(self) -> tuple[bool, int, str]:
         """Verify cryptographic integrity of every event in events.jsonl.

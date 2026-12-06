@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import mimetypes
+import re
 import threading
 import time
 import urllib.parse
@@ -27,7 +28,7 @@ from ..devops.config import DEFAULT_DEVOPS_TOML, DEVOPS_CONFIG_NAME, load_devops
 from ..devops.engine import DevOpsEngine
 from ..devops.feedback import parse_feedback_payload
 from ..devops.harness import ContextBudgetMonitor, EvolutionProposal, EvolutionScope, RepoScaffold
-from ..devops.ledger import AuditChainTamperedError, LedgerError, LoopNotFound
+from ..devops.ledger import LedgerError, LoopNotFound
 from ..devops.models import Mode, RiskTier, Stage
 from ..devops.privacy import redact_for_llm, scan_repository_privacy
 from ..devops.release import ReleaseError
@@ -37,6 +38,12 @@ from ..skills.registry import SkillRegistry, get_skill_registry
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MB request guard
+SOCKET_TIMEOUT_SECONDS = 60
+MAX_CHAT_SESSIONS = 32
+DEFAULT_SESSION_TOKENS = 1_200
+_LOOPBACK_NAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+_PROPOSAL_ID_RE = re.compile(r"EVO-\d{1,8}")
+_GIT_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@{}~^-]{0,199}")
 
 
 class DesktopState:
@@ -58,9 +65,19 @@ class DesktopState:
         cfg = load_devops_config(self.root)
         return DevOpsEngine(self.root, cfg, skill_registry=self.skills)
 
+    def add_session_tokens(self, session_id: str, delta: int) -> int:
+        """Thread-safe running token estimate per chat session (SSE handlers run concurrently)."""
+        with self._agent_lock:
+            used = self._approx_session_tokens.get(session_id, DEFAULT_SESSION_TOKENS) + delta
+            self._approx_session_tokens[session_id] = used
+            return used
+
     def get_or_create_agent(self, session_id: str) -> NeoAgent:
         with self._agent_lock:
             if session_id not in self._agents:
+                if len(self._agents) >= MAX_CHAT_SESSIONS:
+                    # Session ids come from the client; never let them grow memory without bound.
+                    self._agents.pop(next(iter(self._agents)))
                 self._agents[session_id] = NeoAgent(session_id=session_id)
             return self._agents[session_id]
 
@@ -91,15 +108,30 @@ class DesktopState:
         }
 
 
+def _validated_git_ref(ref: str) -> str:
+    """Reject refs that git would parse as options (``--output=...``) or that contain whitespace."""
+    ref = ref.strip()
+    if not _GIT_REF_RE.fullmatch(ref) or ".." in ref:
+        raise ValueError(f"Invalid base ref {ref!r}")
+    return ref
+
+
 def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
     class StudioHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = SOCKET_TIMEOUT_SECONDS
 
         def log_message(self, fmt: str, *args: Any) -> None:
             # Quiet structured operation; avoid noisy stdout spam
             return
 
         # ── Helpers ───────────────────────────────────────────────────────────
+
+        def end_headers(self) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            super().end_headers()
 
         def _send_json(self, status: int, data: Any) -> None:
             raw = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
@@ -110,11 +142,48 @@ def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(raw)
 
+        def _reject(self, status: int, message: str) -> bool:
+            self.close_connection = True
+            self._send_json(status, {"error": message})
+            return False
+
+        def _request_allowed(self, *, mutating: bool) -> bool:
+            """Block DNS rebinding (foreign Host) and drive-by cross-site requests.
+
+            Binding to loopback is not enough: any web page can still send requests to
+            127.0.0.1. A ``text/plain`` POST needs no CORS preflight, so mutating calls must
+            be JSON and must come from this server's own origin (or from a non-browser client,
+            which sends no ``Origin``).
+            """
+            bind_host, port = self.server.server_address[:2]
+            allowed = _LOOPBACK_NAMES | {str(bind_host)}
+            try:
+                host = urllib.parse.urlsplit(f"//{self.headers.get('Host', '')}").hostname
+                origin = self.headers.get("Origin")
+                o = urllib.parse.urlsplit(origin) if origin is not None else None
+                origin_ok = o is None or (o.hostname in allowed and o.port == port)
+            except ValueError:
+                return self._reject(HTTPStatus.BAD_REQUEST, "Malformed Host or Origin header")
+            if host not in allowed:
+                return self._reject(HTTPStatus.FORBIDDEN, "Host not allowed")
+            if not origin_ok:
+                return self._reject(HTTPStatus.FORBIDDEN, "Cross-origin request blocked")
+            if mutating:
+                has_body = (self.headers.get("Content-Length") or "0").strip() not in ("", "0")
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if has_body and ctype != "application/json":
+                    return self._reject(
+                        HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json"
+                    )
+            return True
+
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0:
                 return {}
             if length > MAX_BODY_BYTES:
+                # The unread body would otherwise be parsed as the next pipelined request.
+                self.close_connection = True
                 raise ValueError("Payload exceeds 2MB limit")
             raw = self.rfile.read(length).decode("utf-8", errors="replace")
             obj = json.loads(raw)
@@ -140,6 +209,8 @@ def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
         # ── HTTP GET ──────────────────────────────────────────────────────────
 
         def do_GET(self) -> None:
+            if not self._request_allowed(mutating=False):
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
@@ -162,6 +233,9 @@ def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
                 if path.startswith("/api/loops/"):
                     parts = [p for p in path.split("/") if p]
                     # ["api", "loops", "<id>", ...]
+                    if len(parts) < 3:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Loop id required"})
+                        return
                     loop_id = parts[2]
                     eng = state.engine()
                     lp = eng.ledger.load(loop_id)
@@ -256,10 +330,7 @@ def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/metrics":
                     eng = state.engine()
-                    try:
-                        valid, cnt, msg = eng.ledger.verify_audit_chain()
-                    except AuditChainTamperedError as tam:
-                        valid, cnt, msg = False, 0, str(tam)
+                    valid, cnt, msg = eng.ledger.audit_chain_status()
                     snap = eng.metrics_snapshot()
                     snap["ledger_verification"] = {
                         "valid": valid,
@@ -271,7 +342,7 @@ def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/context":
                     sid = (qs.get("session_id") or ["default"])[0]
-                    used = state._approx_session_tokens.get(sid, 1_200)
+                    used = state.add_session_tokens(sid, 0)
                     st = state.context_monitor.check(used)
                     self._send_json(
                         HTTPStatus.OK,
@@ -288,14 +359,18 @@ def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
                 # Static SPA assets
                 self._serve_static(path)
 
-            except LoopNotFound as nf:
+            except (LoopNotFound, FileNotFoundError) as nf:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(nf)})
+            except (LedgerError, ValueError) as err:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(err)})
             except Exception as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
         # ── HTTP POST ─────────────────────────────────────────────────────────
 
         def do_POST(self) -> None:
+            if not self._request_allowed(mutating=True):
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
 
@@ -325,7 +400,7 @@ def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
                     files = list(body.get("files") or [])
                     lines = int(body.get("changed_lines") or 0)
                     diff_txt = ""
-                    base = body.get("base") or eng.cfg.base_branch
+                    base = _validated_git_ref(str(body.get("base") or eng.cfg.base_branch))
                     if body.get("from_git") and is_git_repo(state.root):
                         try:
                             files = files or changed_files(state.root, base)
@@ -371,6 +446,8 @@ def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/harness/evolution/approve":
                     prop_id = str(body.get("proposal_id") or "").strip()
                     approver = str(body.get("by") or "desktop-engineer").strip()
+                    if not _PROPOSAL_ID_RE.fullmatch(prop_id):
+                        raise ValueError(f"Invalid proposal id {prop_id!r} (expected EVO-<number>)")
                     pending_file = eng.evolution.pending_dir / f"{prop_id}.json"
                     if not pending_file.is_file():
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Proposal {prop_id} not found"})
@@ -469,6 +546,7 @@ def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
                     str(body.get("point") or "review"),
                     str(body.get("by") or "engineer"),
                     str(body.get("note") or ""),
+                    channel="studio",
                 )
             elif act == "waive":
                 eng.waive(
@@ -518,7 +596,8 @@ def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
                     max_tasks=int(body["max_tasks"]) if body.get("max_tasks") else None,
                 )
             elif act == "acceptance":
-                res = eng.run_acceptance(lp, acceptance_cmd=str(body.get("cmd") or ""))
+                # Never execute a command taken from an HTTP body; commands come from the CLI only.
+                res = eng.run_acceptance(lp)
             elif act == "autopilot":
                 bundle = state.skills.build_context_bundle(lp.activated_skills)
                 chain, _ = build_review_chain(
@@ -570,8 +649,23 @@ def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.close_connection = True
 
+            # Once headers are out, every failure must become an `error` + `done` frame;
+            # otherwise the UI is left with an empty answer bubble and the thread dies silently.
+            try:
+                self._stream_chat(message, session_id, role)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return  # client went away; nothing left to tell it
+            except Exception as exc:  # noqa: BLE001 - reported to the client as an SSE error frame
+                try:
+                    self._write_sse("error", {"message": f"{type(exc).__name__}: {exc}"})
+                    self._write_sse("done", {"mode": "error"})
+                except OSError:
+                    pass
+
+        def _stream_chat(self, message: str, session_id: str, role: str) -> None:
             if not message:
                 self._write_sse("error", {"message": "Empty message"})
+                self._write_sse("done", {"mode": "error"})
                 return
 
             cfg = get_config()
@@ -579,8 +673,7 @@ def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
             scrubbed_msg = redact_for_llm(message, eng.cfg.privacy)
 
             # Track L4 context budget across conversation
-            used = state._approx_session_tokens.get(session_id, 1_200) + max(20, len(scrubbed_msg) // 3)
-            state._approx_session_tokens[session_id] = used
+            used = state.add_session_tokens(session_id, max(20, len(scrubbed_msg) // 3))
             ctx_st = state.context_monitor.check(used)
             self._write_sse(
                 "context_status",
@@ -605,7 +698,7 @@ def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
                     if ev.kind == AgentEventKind.REASONING:
                         self._write_sse("reasoning", {"delta": str(ev.data)})
                     elif ev.kind == AgentEventKind.TOKEN:
-                        state._approx_session_tokens[session_id] += max(1, len(str(ev.data)) // 4)
+                        state.add_session_tokens(session_id, max(1, len(str(ev.data)) // 4))
                         self._write_sse("token", {"delta": str(ev.data)})
                     elif ev.kind == AgentEventKind.TOOL_CALL_START:
                         self._write_sse("tool_start", ev.data if isinstance(ev.data, dict) else {"info": str(ev.data)})
@@ -615,10 +708,7 @@ def _make_handler(state: DesktopState) -> type[BaseHTTPRequestHandler]:
                         self._write_sse("error", {"message": str(ev.data)})
                 self._write_sse("done", {"mode": "llm"})
 
-            try:
-                asyncio.run(_pump())
-            except Exception as exc:
-                self._write_sse("error", {"message": str(exc)})
+            asyncio.run(_pump())
 
         def _stream_local_harness_advisor(
             self, eng: DevOpsEngine, prompt: str, role: str = "architect"

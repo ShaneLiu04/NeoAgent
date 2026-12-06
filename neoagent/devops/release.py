@@ -13,10 +13,7 @@ Core SRE invariants:
 from __future__ import annotations
 
 import json
-import os
 import re
-import shlex
-import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -25,9 +22,11 @@ from typing import Any
 
 from .config import ReleasePolicyConfig
 from .gates import HealthSample, evaluate_canary_health
+from .proc import ProcResult, run_bounded, split_command
 
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+\-]{0,63}$")
 POLLS_PER_STAGE = 3
+RELEASE_CMD_TIMEOUT_SECONDS = 900
 
 
 class ReleaseError(Exception):
@@ -35,7 +34,7 @@ class ReleaseError(Exception):
 
 
 def validate_release_version(version: str) -> str:
-    if not _VERSION_RE.match(version or ""):
+    if not _VERSION_RE.fullmatch(version or ""):
         raise ReleaseError(
             f"Illegal release version {version!r} (only [A-Za-z0-9._+-] allowed, blocks injection)"
         )
@@ -118,8 +117,11 @@ def run_progressive_release(
                 state, hooks, f"Deployment at {percent}% failed: {dep_err}"
             )
 
+        # Observe the whole soak window: a regression that only shows up late in the window
+        # (leak, cache expiry, cron) must still block promotion. Only "unhealthy" exits early.
         verdict_status = "insufficient_data"
         reasons: list[str] = []
+        last_sample: HealthSample | None = None
         for _ in range(POLLS_PER_STAGE):
             hooks.sleep(soak_seconds / POLLS_PER_STAGE)
             try:
@@ -130,7 +132,7 @@ def run_progressive_release(
                 )
 
             verdict = evaluate_canary_health(sample, baseline, cfg.health)
-            verdict_status, reasons = verdict.status, verdict.reasons
+            verdict_status, reasons, last_sample = verdict.status, verdict.reasons, sample
             if verdict.status == "unhealthy":
                 state.stages.append(
                     {
@@ -141,23 +143,17 @@ def run_progressive_release(
                     }
                 )
                 return _trigger_rollback(state, hooks, "; ".join(reasons))
-            if verdict.status == "healthy":
-                state.stages.append(
-                    {
-                        "percent": percent,
-                        "verdict": "healthy",
-                        "sample": sample.to_dict(),
-                        "reasons": [],
-                    }
-                )
-                break
-        else:
+
+        if verdict_status != "healthy" or last_sample is None:
             state.stages.append(
                 {"percent": percent, "verdict": verdict_status, "reasons": reasons}
             )
             state.status = "held"
             state.reason = f"Canary held at {percent}% due to insufficient traffic: {'; '.join(reasons)}"
             return state
+        state.stages.append(
+            {"percent": percent, "verdict": "healthy", "sample": last_sample.to_dict(), "reasons": []}
+        )
 
         state.completed_percent = percent
 
@@ -165,18 +161,16 @@ def run_progressive_release(
     return state
 
 
-def _exec_tokenized(template: str, cwd: Path, **fmt: Any) -> subprocess.CompletedProcess[str]:
-    tokens = shlex.split(template, posix=(os.name != "nt"))
-    formatted = [t.format(**fmt) for t in tokens]
-    return subprocess.run(
-        formatted,
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=900,
-    )
+def _no_sleep(_seconds: float) -> None:
+    return None
+
+
+def _exec_tokenized(template: str, cwd: Path, **fmt: Any) -> ProcResult:
+    try:
+        formatted = [t.format(**fmt) for t in split_command(template)]
+    except (KeyError, IndexError, ValueError) as exc:
+        raise ReleaseError(f"Invalid placeholder in release command {template!r}: {exc}") from exc
+    return run_bounded(formatted, cwd=cwd, timeout=RELEASE_CMD_TIMEOUT_SECONDS)
 
 
 def build_command_release_hooks(
@@ -190,6 +184,10 @@ def build_command_release_hooks(
         raise ReleaseError(
             "Release refused: release.rollback_cmd is empty. No rollback capability, no deploy permission."
         )
+    if dry_run:
+        # Nothing is deployed, so there is nothing to soak; real sleeps would stall a
+        # Studio worker for the full soak schedule (20 minutes with the default stages).
+        sleep = _no_sleep
 
     def deploy(version: str, percent: int) -> None:
         if dry_run:

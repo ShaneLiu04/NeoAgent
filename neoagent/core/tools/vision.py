@@ -12,28 +12,33 @@ from pathlib import Path
 from ..config import get_config
 from ..security import Capability
 from .base import RiskLevel, neoagent_tool
+from .fileops import _resolve_safe
+
+#: 5 MB after base64 encoding (4/3 overhead), checked *before* the file is read.
+MAX_IMAGE_BYTES = 3_750_000
+_EXT_TO_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
 
 
 def _encode_image(image_path: str) -> tuple[str, str]:
-    """Read and base64-encode an image file. Returns (base64_string, mime_type)."""
-    path = Path(image_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Image not found: {image_path}")
+    """Read and base64-encode a workspace image. Returns (base64_string, mime_type).
 
-    ext_to_mime = {
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".gif": "image/gif",
-        ".webp": "image/webp",
-        ".bmp": "image/bmp",
-    }
-    mime = ext_to_mime.get(path.suffix.lower(), "image/png")
-
-    with open(path, "rb") as f:
-        encoded = base64.b64encode(f.read()).decode("utf-8")
-
-    return encoded, mime
+    Confined to the workspace like every other FILESYSTEM_READ tool: the bytes are uploaded
+    to the LLM provider, so an unconfined path would exfiltrate ``~/.ssh/id_rsa``.
+    """
+    path: Path = _resolve_safe(image_path, must_exist=True)
+    mime = _EXT_TO_MIME.get(path.suffix.lower())
+    if mime is None or not path.is_file():
+        raise ValueError(f"Not a supported image file: {image_path}")
+    if path.stat().st_size > MAX_IMAGE_BYTES:
+        raise ValueError("Image too large. Max 5MB after base64 encoding.")
+    return base64.b64encode(path.read_bytes()).decode("utf-8"), mime
 
 
 @neoagent_tool(
@@ -53,14 +58,10 @@ async def analyze_image(image_path: str, question: str = "Describe this image in
     """
     try:
         encoded, mime = _encode_image(image_path)
-    except FileNotFoundError as e:
-        return str(e)
-    except Exception as e:
+    except (FileNotFoundError, PermissionError, ValueError) as e:
+        return f"Error: {e}"
+    except OSError as e:
         return f"Failed to read image: {e}"
-
-    # Check file size (max 5MB base64-encoded)
-    if len(encoded) > 5_000_000:
-        return "Error: image too large. Max 5MB after base64 encoding."
 
     data_url = f"data:{mime};base64,{encoded}"
 

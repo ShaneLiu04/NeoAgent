@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import os
 import random
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from enum import Enum
@@ -176,29 +177,36 @@ class SmartRouter:
         ],
     }
 
+    _COMPLEX_RE = re.compile(
+        r"\b(?:" + "|".join(re.escape(w) for w in COMPLEXITY_INDICATORS[TaskComplexity.COMPLEX]) + r")\b"
+    )
+    _SIMPLE_RE = re.compile(
+        r"\b(?:" + "|".join(re.escape(w) for w in COMPLEXITY_INDICATORS[TaskComplexity.SIMPLE]) + r")\b"
+    )
+
     def __init__(self, enabled: bool = True) -> None:
         self.enabled = enabled
 
     def classify(self, messages: list[BaseMessage]) -> TaskComplexity:
-        """Classify task complexity from message content."""
+        """Classify the complexity of the *latest user request*.
+
+        Only the last human message counts: the system prompt ("think step by step") would
+        otherwise make every request COMPLEX. Indicators match whole words, so "hi" does not
+        fire inside "this" and "no" not inside "know".
+        """
         if not self.enabled:
             return TaskComplexity.COMPLEX
 
-        combined = " ".join(
-            str(m.content).lower() for m in messages if hasattr(m, "content") and m.content
+        latest = next(
+            (str(m.content).lower() for m in reversed(messages) if getattr(m, "type", "") == "human"),
+            "",
         )
-
-        # Check complex indicators first
-        for indicator in self.COMPLEXITY_INDICATORS[TaskComplexity.COMPLEX]:
-            if indicator in combined:
-                return TaskComplexity.COMPLEX
-
-        # Check simple indicators
-        for indicator in self.COMPLEXITY_INDICATORS[TaskComplexity.SIMPLE]:
-            if indicator in combined:
-                return TaskComplexity.SIMPLE
-
-        # Default: moderate
+        if not latest:
+            return TaskComplexity.MODERATE
+        if self._COMPLEX_RE.search(latest):
+            return TaskComplexity.COMPLEX
+        if self._SIMPLE_RE.search(latest):
+            return TaskComplexity.SIMPLE
         return TaskComplexity.MODERATE
 
 
@@ -260,7 +268,9 @@ def create_llm(
     if provider in ("openai", "aliyun", "dashscope", "deepseek", "tencent", "groq"):
         from langchain_openai import ChatOpenAI
 
-        key = api_key or cfg.api_key_for(provider) or cfg.api_key_for("openai")
+        # Never fall back to OPENAI_API_KEY for another vendor: it would be sent as a Bearer
+        # token to that vendor's endpoint.
+        key = api_key or cfg.api_key_for(provider)
         if not key:
             raise ValueError(f"No API key found for provider '{provider}'")
 
@@ -271,6 +281,9 @@ def create_llm(
             final_url = "https://api.deepseek.com/v1"
         elif not final_url and provider == "groq":
             final_url = "https://api.groq.com/openai/v1"
+        elif not final_url and provider == "tencent":
+            # No safe default: without one the request (and key) would go to api.openai.com.
+            raise ValueError("Provider 'tencent' requires an explicit base_url")
 
         # Provider-specific kwargs for OpenAI-compatible endpoints
         extra_kwargs = dict(kwargs)

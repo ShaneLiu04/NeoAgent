@@ -33,11 +33,19 @@ _PROXY_AUTH_URL_RE = re.compile(
     r"(?i)\b(?:https?|socks5?)://[^/\s\"'`]+:[^@\s\"'`]+@[^\s\"'`]+"
 )
 
-# Placeholder / documentation exemption markers (per Harness L6 portability spec)
-_PLACEHOLDER_EXEMPT_RE = re.compile(
-    r"<[^>]+>|\bplaceholder\b|\bexample\b|占位|示例|/Users/me\b|/home/user\b",
-    re.IGNORECASE,
+# Placeholder / documentation exemptions (per Harness L6 portability spec). They are tested
+# against the *match itself*: a whole-line test let any "<b>" or "for example" on the same
+# line hide a real path.
+_PLACEHOLDER_EXEMPT_RE = re.compile(r"<[^>]+>|\bplaceholder\b|\bexample\b|占位|示例", re.IGNORECASE)
+_PLACEHOLDER_USERS = frozenset(
+    {"me", "user", "username", "you", "yourname", "your_name", "your-name", "name", "example", "xxx"}
 )
+_PATH_USER_RE = re.compile(r"(?:\\Users\\|/Users/|/home/)([^\\/]+)")
+
+
+def _is_placeholder_path(matched: str) -> bool:
+    m = _PATH_USER_RE.search(matched)
+    return bool(m) and m.group(1).lower() in _PLACEHOLDER_USERS
 
 _DEFAULT_SKIP_DIRS = {
     ".git",
@@ -108,8 +116,9 @@ def _compile_custom_patterns(cfg: PrivacyPolicyConfig) -> list[tuple[str, re.Pat
             continue
         try:
             compiled.append((f"blocked-regex:{idx + 1}", re.compile(raw_pat)))
-        except re.error:
-            continue
+        except re.error as exc:
+            # Fail closed: silently skipping would quietly switch a DLP rule off.
+            raise ValueError(f"privacy.blocked_regexes[{idx}] is not a valid regex: {exc}") from exc
     return compiled
 
 
@@ -120,7 +129,7 @@ def redact_for_llm(text: str, cfg: PrivacyPolicyConfig | None = None) -> str:
         return text
 
     scrubbed = text
-    if policy.block_proxy_or_urls if hasattr(policy, "block_proxy_or_urls") else policy.block_internal_urls:
+    if policy.block_internal_urls:
         scrubbed = _PROXY_AUTH_URL_RE.sub("<REDACTED_AUTH_URL>", scrubbed)
         scrubbed = _INTERNAL_DOMAIN_RE.sub("<REDACTED_INTERNAL_URL>", scrubbed)
     if policy.block_workstation_paths:
@@ -155,7 +164,7 @@ def scan_line_privacy(
                 )
             )
         for m in _INTERNAL_DOMAIN_RE.finditer(line_text):
-            if not _PLACEHOLDER_EXEMPT_RE.search(line_text):
+            if not _PLACEHOLDER_EXEMPT_RE.search(m.group(0)):
                 violations.append(
                     PrivacyViolation(
                         rule="privacy-internal-domain",
@@ -166,8 +175,10 @@ def scan_line_privacy(
                     )
                 )
 
-    if policy.block_workstation_paths and not _PLACEHOLDER_EXEMPT_RE.search(line_text):
+    if policy.block_workstation_paths:
         for m in _WORKSTATION_PATH_RE.finditer(line_text):
+            if _is_placeholder_path(m.group(0)):
+                continue
             violations.append(
                 PrivacyViolation(
                     rule="privacy-workstation-path",

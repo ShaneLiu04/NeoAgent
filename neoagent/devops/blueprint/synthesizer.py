@@ -95,11 +95,13 @@ def scan_repo_domain_context(
 
     for rel in files:
         norm = rel.replace("\\", "/").lstrip("/")
+        p = (root / norm).resolve()
+        if not p.is_relative_to(root):
+            continue  # never plan file writes outside the repository (`../x.py`, `C:/x.py`)
         if is_test_file(norm):
             tests.append(norm)
             continue
-        p = (root / norm).resolve()
-        if p.is_file() and p.is_relative_to(root):
+        if p.is_file():
             existing.append(norm)
             if p.suffix == ".py":
                 syms = _extract_python_symbols(p)

@@ -28,7 +28,8 @@ _AUTHOR_PATH_RE = re.compile(
 
 def parse_frontmatter(raw_markdown: str) -> tuple[dict[str, Any], str]:
     """Parse YAML frontmatter from SKILL.md without failing on unquoted colons."""
-    m = _FRONTMATTER_RE.match(raw_markdown)
+    # Windows editors prepend a BOM; without stripping it the frontmatter is never found (F1 fails).
+    m = _FRONTMATTER_RE.match(raw_markdown.lstrip("\ufeff"))
     if not m:
         return {}, raw_markdown
 
@@ -39,22 +40,53 @@ def parse_frontmatter(raw_markdown: str) -> tuple[dict[str, Any], str]:
         parsed = yaml.safe_load(fm_text)
         if isinstance(parsed, dict):
             return parsed, body
-    except Exception:
+    except Exception:  # noqa: BLE001 - PyYAML is optional and SKILL.md often has unquoted colons
         pass
+    return _fallback_frontmatter(fm_text), body
 
-    # Resilient line-by-line fallback for SKILL.md files with unescaped colons
+
+_BLOCK_SCALARS = (">", "|", ">-", "|-", ">+", "|+")
+
+
+def _yaml_scalar(raw: str) -> Any:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+        return val[1:-1]
+    val = re.split(r"\s+#", val, maxsplit=1)[0].strip()  # inline comment
+    return None if val in ("", "~", "null", "Null", "NULL") else val
+
+
+def _fallback_frontmatter(fm_text: str) -> dict[str, Any]:
+    """Stdlib parser for the YAML subset SKILL.md uses (PyYAML is an optional dependency).
+
+    Handles ``key: value`` with unescaped colons, ``>`` / ``|`` block scalars, inline comments,
+    ``null``, one level of nested mappings and ``- item`` lists, so results match PyYAML.
+    """
     meta: dict[str, Any] = {}
-    current_key: str | None = None
+    key: str | None = None
+    block: str | None = None
     for line in fm_text.splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
+        if not line.strip() or (block is None and line.lstrip().startswith("#")):
             continue
         if not line.startswith((" ", "\t")) and ":" in line:
-            key, val = line.split(":", 1)
-            current_key = key.strip()
-            meta[current_key] = val.strip().strip("'\"")
-        elif current_key and isinstance(meta.get(current_key), str):
-            meta[current_key] = (meta[current_key] + " " + line.strip()).strip()
-    return meta, body
+            k, v = line.split(":", 1)
+            key, v = k.strip(), v.strip()
+            block = v[0] if v in _BLOCK_SCALARS else None
+            meta[key] = "" if block else _yaml_scalar(v)
+            continue
+        if key is None:
+            continue
+        text, cur = line.strip(), meta.get(key)
+        if block is not None:
+            meta[key] = f"{cur}{' ' if block == '>' else chr(10)}{text}" if cur else text
+        elif text.startswith("- ") and (cur is None or isinstance(cur, list)):
+            meta[key] = [*(cur or []), _yaml_scalar(text[2:])]
+        elif ":" in text and (cur is None or isinstance(cur, dict)):
+            sub_k, sub_v = text.split(":", 1)
+            meta[key] = {**(cur or {}), sub_k.strip(): _yaml_scalar(sub_v)}
+        elif isinstance(cur, str):
+            meta[key] = f"{cur} {text}".strip()
+    return meta
 
 
 @dataclass
@@ -148,10 +180,11 @@ class SkillDescriptor:
     def validate_harness(self) -> SkillValidationReport:
         """Run Harness L6 F1-F4 checks against this skill."""
         raw = self.skill_md_path.read_text(encoding="utf-8", errors="replace")
-        has_fm = bool(_FRONTMATTER_RE.match(raw))
+        has_fm = bool(_FRONTMATTER_RE.match(raw.lstrip("\ufeff")))
         fm, _ = parse_frontmatter(raw)
-        raw_name = str(fm.get("name", "")).strip()
-        raw_desc = str(fm.get("description", "")).strip()
+        # `name: null` must count as missing, not as the string "None".
+        raw_name = str(fm.get("name") or "").strip()
+        raw_desc = str(fm.get("description") or "").strip()
         dir_name = self.root_dir.name
         bad_paths = sorted(set(_AUTHOR_PATH_RE.findall(raw)))[:10]
         return SkillValidationReport(

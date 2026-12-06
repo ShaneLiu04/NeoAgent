@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import ast
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..models import Finding, FindingCategory, Severity
 from ..review.catalog import resolve_rule
-from ..reviewers import is_test_file, parse_diff
+from ..reviewers import diff_path, is_test_file, parse_diff, parse_hunk_header, scan_diff
 from .stack import CodeMetricsThresholds, inspect_debt_markers
 
 _WILDCARD_IMPORT_RE = re.compile(r"^\s*from\s+[A-Za-z0-9_.]+\s+import\s+\*\s*(?:#.*)?$")
@@ -117,6 +118,99 @@ def _max_nesting_depth(stmts: list[ast.stmt], current: int = 0) -> int:
     return best
 
 
+@dataclass
+class _Hunk:
+    old_start: int
+    old_count: int
+    lines: list[tuple[str, str]] = field(default_factory=list)  # (kind, text) in diff order
+
+
+def _hunks_by_file(diff_text: str) -> dict[str, list[_Hunk]]:
+    out: dict[str, list[_Hunk]] = {}
+    old_file = new_file = ""
+    cur: _Hunk | None = None
+    for kind, raw in scan_diff(diff_text):
+        if kind == "old":
+            old_file, cur = diff_path(raw[4:], "a/"), None
+        elif kind == "new":
+            new_file, cur = diff_path(raw[4:], "b/"), None
+        elif kind == "hunk":
+            old_start, old_count, _, _ = parse_hunk_header(raw)  # type: ignore[misc]
+            cur = _Hunk(old_start, old_count)
+            out.setdefault(new_file or old_file, []).append(cur)
+        elif kind in ("add", "del", "ctx") and cur is not None:
+            cur.lines.append((kind, raw[1:]))
+    return out
+
+
+def _apply_hunks(base: list[str], hunks: list[_Hunk]) -> list[str] | None:
+    """Apply hunks whose old side is ``base``; ``None`` when the context does not match."""
+    if not hunks:
+        return None
+    out: list[str] = []
+    idx = 0
+    for h in hunks:
+        start = h.old_start - 1 if h.old_count > 0 else h.old_start
+        if start < idx or start > len(base):
+            return None
+        out.extend(base[idx:start])
+        idx = start
+        for kind, text in h.lines:
+            if kind == "add":
+                out.append(text)
+                continue
+            if idx >= len(base) or base[idx] != text:
+                return None
+            if kind == "ctx":
+                out.append(text)
+            idx += 1
+    out.extend(base[idx:])
+    return out
+
+
+_DECLARATIVE_BASES = frozenset(
+    {"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag", "BaseModel", "BaseSettings", "TypedDict", "NamedTuple", "Protocol"}
+)
+#: Callables that consume a lambda argument before the loop iteration ends.
+_EAGER_CONSUMERS = frozenset(
+    {"sorted", "min", "max", "map", "filter", "any", "all", "sum", "list", "tuple", "set", "dict", "reduce"}
+)
+
+
+def _finally_jumps(stmts: list[ast.stmt]) -> list[ast.stmt]:
+    """``return``/``break``/``continue`` that would abort the ``finally`` block itself.
+
+    ``break``/``continue`` scoped to a loop *inside* ``finally``, and ``return`` inside a nested
+    function or lambda, do not discard the in-flight exception.
+    """
+    found: list[ast.stmt] = []
+
+    def visit(node: ast.AST, in_loop: bool) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, ast.Return) or (isinstance(node, (ast.Break, ast.Continue)) and not in_loop):
+            found.append(node)  # type: ignore[arg-type]
+        loop = in_loop or isinstance(node, (ast.For, ast.AsyncFor, ast.While))
+        for child in ast.iter_child_nodes(node):
+            visit(child, loop)
+
+    for st in stmts:
+        visit(st, False)
+    return found
+
+
+def _immediately_consumed_lambdas(stmt: ast.stmt) -> set[int]:
+    """ids of lambdas passed as ``key=`` or to an eager consumer (``sorted``, ``max``, ...)."""
+    consumed: set[int] = set()
+    for call in ast.walk(stmt):
+        if not isinstance(call, ast.Call):
+            continue
+        consumed.update(id(kw.value) for kw in call.keywords if kw.arg == "key" and isinstance(kw.value, ast.Lambda))
+        if _dotted_call_name(call).rsplit(".", 1)[-1] in _EAGER_CONSUMERS:
+            consumed.update(id(a) for a in call.args if isinstance(a, ast.Lambda))
+    return consumed
+
+
 def _collect_target_names(target: ast.expr) -> set[str]:
     out: set[str] = set()
     if isinstance(target, ast.Name):
@@ -133,6 +227,8 @@ class CleanCodeReviewer:
     name = "clean-code"
     deterministic = True
     attributable = True
+    # Given a repo root it parses the checked-out file, or - for the inverted (old-side) diff -
+    # the file reconstructed by applying that diff to the worktree; see `_load_python_source`.
     reads_worktree = False
     context_inputs = ("diff", "touched_file_ast")
 
@@ -180,13 +276,14 @@ class CleanCodeReviewer:
                     )
 
         # 2. Python AST structural & language-gotcha checks
+        hunks = _hunks_by_file(diff_text) if repo_root is not None else {}
         for rel, line_map in py_added_lines.items():
-            source_text = self._load_python_source(rel, line_map, repo_root)
+            source_text = self._load_python_source(rel, line_map, repo_root, hunks.get(rel, []))
             if not source_text:
                 continue
             try:
                 tree = ast.parse(source_text, filename=rel)
-            except SyntaxError:
+            except (SyntaxError, ValueError, RecursionError):  # ValueError: NUL bytes
                 continue
             findings.extend(
                 self._inspect_python_ast(
@@ -202,13 +299,29 @@ class CleanCodeReviewer:
 
     @staticmethod
     def _load_python_source(
-        rel: str, added_map: dict[int, str], repo_root: Path | None
+        rel: str,
+        added_map: dict[int, str],
+        repo_root: Path | None,
+        hunks: list[_Hunk] | None = None,
     ) -> str:
+        """Source of the diff's *new* side for ``rel``.
+
+        The worktree file is used as-is when it already is that side (live review). For the
+        inverted diff used by old-side attribution the worktree is the diff's *old* side, so the
+        diff is applied to it to rebuild the pre-change file; analysing the current file there
+        would match new code against old line numbers.
+        """
         if repo_root is not None:
             root = repo_root.resolve()
             cand = (root / rel).resolve()
             if cand.is_file() and cand.is_relative_to(root):
-                return cand.read_text(encoding="utf-8", errors="replace")
+                text = cand.read_text(encoding="utf-8", errors="replace")
+                lines = text.splitlines()
+                if all(0 < ln <= len(lines) and lines[ln - 1] == t for ln, t in added_map.items()):
+                    return text
+                rebuilt = _apply_hunks(lines, hunks or [])
+                if rebuilt is not None:
+                    return "\n".join(rebuilt) + "\n"
         # Pure-diff fallback (used in old-side attribution & unit tests without worktree):
         # reconstruct contiguous added blocks when line numbers start at 1 or form valid Python.
         if not added_map:
@@ -221,7 +334,7 @@ class CleanCodeReviewer:
         try:
             ast.parse(candidate)
             return candidate
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError):
             return ""
 
     def _inspect_python_ast(
@@ -245,11 +358,34 @@ class CleanCodeReviewer:
             # ── Function-level clean-code & async checks ─────────────────────
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
-                touches_fn = any(node.lineno <= ln <= end_ln for ln in added_lines)
+                added_in_fn = sum(1 for ln in added_lines if node.lineno <= ln <= end_ln)
+                touches_fn = added_in_fn > 0
                 header_added = node.lineno in added_lines
+                length = end_ln - node.lineno + 1
+
+                # A body-only edit that pushes an in-budget function over the limit is this
+                # change's doing; a function that was already too long is pre-existing debt.
+                if (
+                    not is_test
+                    and not header_added
+                    and touches_fn
+                    and length > th.max_function_lines >= length - added_in_fn
+                ):
+                    out.append(
+                        _make_finding(
+                            "cc-long-function",
+                            f"Function '{node.name}' grew to {length} lines with this change "
+                            f"(budget <= {th.max_function_lines})",
+                            Severity.MAJOR if length > th.hard_function_lines else Severity.MINOR,
+                            source=self.name,
+                            file=rel,
+                            line=node.lineno,
+                            suggestion="Extract the new block into a focused helper function.",
+                            evidence=_ev(node.lineno, f"def {node.name}(...)"),
+                        )
+                    )
 
                 if not is_test and header_added:
-                    length = end_ln - node.lineno + 1
                     if length > th.max_function_lines:
                         sev = Severity.MAJOR if length > th.hard_function_lines else Severity.MINOR
                         out.append(
@@ -343,7 +479,8 @@ class CleanCodeReviewer:
                     (b.id if isinstance(b, ast.Name) else getattr(b, "attr", ""))
                     for b in node.bases
                 }
-                if bases & {"Enum", "IntEnum", "StrEnum"}:
+                # Declarative classes copy or never mutate class-level defaults.
+                if bases & _DECLARATIVE_BASES or node.name in ("Meta", "Config"):
                     continue
                 is_dc = any(
                     (isinstance(d, ast.Name) and d.id == "dataclass")
@@ -388,21 +525,20 @@ class CleanCodeReviewer:
 
             # ── Try/except/finally hazards ───────────────────────────────────
             elif isinstance(node, ast.Try):
-                for fin_stmt in node.finalbody:
-                    for sub in ast.walk(fin_stmt):
-                        if isinstance(sub, (ast.Return, ast.Break, ast.Continue)) and getattr(sub, "lineno", 0) in added_lines:
-                            out.append(
-                                _make_finding(
-                                    "py-finally-jump",
-                                    "Control-flow jump (`return`/`break`/`continue`) inside `finally` silently discards active exceptions",
-                                    Severity.MAJOR,
-                                    source=self.name,
-                                    file=rel,
-                                    line=sub.lineno,
-                                    suggestion="Keep `finally` strictly for resource cleanup; move `return` outside `finally`.",
-                                    evidence=_ev(sub.lineno),
-                                )
+                for jump in _finally_jumps(node.finalbody):
+                    if jump.lineno in added_lines:
+                        out.append(
+                            _make_finding(
+                                "py-finally-jump",
+                                "Control-flow jump (`return`/`break`/`continue`) inside `finally` silently discards active exceptions",
+                                Severity.MAJOR,
+                                source=self.name,
+                                file=rel,
+                                line=jump.lineno,
+                                suggestion="Keep `finally` strictly for resource cleanup; move `return` outside `finally`.",
+                                evidence=_ev(jump.lineno),
                             )
+                        )
                 for handler in node.handlers:
                     err_var = handler.name or "err"
                     for sub in ast.walk(handler):
@@ -481,8 +617,13 @@ class CleanCodeReviewer:
     ) -> list[Finding]:
         out: list[Finding] = []
         for st in stmts:
+            consumed = _immediately_consumed_lambdas(st)
             for sub in ast.walk(st):
-                if isinstance(sub, ast.Lambda) and getattr(sub, "lineno", 0) in added_lines:
+                if (
+                    isinstance(sub, ast.Lambda)
+                    and id(sub) not in consumed
+                    and getattr(sub, "lineno", 0) in added_lines
+                ):
                     out.extend(self._inspect_lambda_capture(sub, loop_vars, rel, ev_fn))
         return out
 

@@ -27,6 +27,7 @@ from .autofix import (
 from .blueprint import (
     AcceptanceVerifier,
     BlueprintBackend,
+    BlueprintPhase,
     BlueprintPhaseGate,
     BlueprintWorkspace,
     NeoAgentBlueprintBackend,
@@ -45,7 +46,7 @@ from .harness import (
     SpecPhaseGate,
     route_workflow_weight,
 )
-from .ledger import DevOpsLedger, IllegalTransition
+from .ledger import DevOpsLedger, IllegalTransition, LedgerError
 from .metrics import compute_devops_metrics
 from .models import (
     FailureKind,
@@ -83,6 +84,9 @@ from .standards import LANGUAGE_STANDARDS, QualityStackBundle, QualityStackCompi
 from .vcs import count_changed_lines, diff_against
 
 OK, USAGE, GATE_FAILED, WAITING, ESCALATED = 0, 1, 2, 3, 4
+
+#: Approval channels driven by AI clients rather than a person at a keyboard.
+AGENT_CHANNELS = frozenset({"mcp"})
 
 
 class DevOpsEngine:
@@ -247,6 +251,7 @@ class DevOpsEngine:
             strict_clarify=strict_clarify,
         )
         ws = self.blueprint_workspace(loop.id)
+        ws.reset()
         written = ws.save(
             spec=bundle.spec,
             design=bundle.design,
@@ -369,7 +374,8 @@ class DevOpsEngine:
         if rec.passed:
             return StepResult(OK, loop.stage.value, f"{norm.upper()} Phase Gate PASSED (round {round_no})", payload)
         if round_no >= 3:
-            self.ledger.escalate(loop, f"{norm.upper()} Phase Gate failed {round_no} rounds; human ruling required")
+            if loop.stage not in (Stage.ESCALATED, Stage.DONE):
+                self.ledger.escalate(loop, f"{norm.upper()} Phase Gate failed {round_no} rounds; human ruling required")
             return StepResult(ESCALATED, loop.stage.value, f"{norm.upper()} Phase Gate failed 3 rounds; escalated", payload)
         return StepResult(
             GATE_FAILED,
@@ -446,6 +452,14 @@ class DevOpsEngine:
         ws = self.blueprint_workspace(loop.id)
         if not ws.exists():
             return StepResult(USAGE, loop.stage.value, "No Blueprint initialized for this loop")
+        phase = detect_phase(ws).phase
+        if phase not in (BlueprintPhase.ACCEPTANCE, BlueprintPhase.COMPLETE):
+            return StepResult(
+                USAGE,
+                loop.stage.value,
+                f"Acceptance requires every task passing and the S/D/C review passed "
+                f"(current Blueprint phase: {phase.value})",
+            )
         report = AcceptanceVerifier.run_and_archive(
             workspace=ws,
             repo_root=self.root,
@@ -891,8 +905,9 @@ class DevOpsEngine:
         state = run_progressive_release(
             self.cfg.release, state, actual_hooks, full_rollout_approved=full_approved
         )
-        loop.evidence["release"] = state.to_dict()
-        data = {"release": state.to_dict()}
+        # Dry runs walk the canary state machine without deploying; metrics must not count them.
+        loop.evidence["release"] = {**state.to_dict(), "dry_run": dry_run}
+        data = {"release": loop.evidence["release"]}
         self.ledger.log_event(
             loop, "release", version=version, status=state.status, dry_run=dry_run
         )
@@ -1080,10 +1095,17 @@ class DevOpsEngine:
             if sid not in sessions:
                 sessions.append(sid)
 
-    def approve(self, loop: LoopRecord, point: str, by: str, note: str = "") -> StepResult:
+    def approve(
+        self, loop: LoopRecord, point: str, by: str, note: str = "", *, channel: str = "cli"
+    ) -> StepResult:
         if point not in ("review", "release", "full_rollout"):
             raise ValueError("Approval point must be one of: review | release | full_rollout")
-        self.ledger.approve(loop, point, by, note)
+        if channel in AGENT_CHANNELS and loop.tier == RiskTier.HIGH:
+            # Generator-evaluator separation: an AI client must not sign off its own HIGH-risk change.
+            raise LedgerError(
+                f"{loop.id} is HIGH risk: '{point}' approval must come from a human via the CLI or Studio"
+            )
+        self.ledger.approve(loop, point, by, note, channel=channel)
         if point == "review" and loop.stage == Stage.REVIEW:
             gate = review_gate(loop, self.cfg.budget)
             if gate.passed:
@@ -1103,7 +1125,7 @@ class DevOpsEngine:
         )
 
     def metrics_snapshot(self) -> dict[str, Any]:
-        valid, _, _ = self.ledger.verify_audit_chain()
+        valid, _, _ = self.ledger.audit_chain_status()
         return compute_devops_metrics(self.ledger.list_all(), chain_verified=valid)
 
     def _measure_isolation(self) -> dict[str, Any]:
@@ -1129,7 +1151,7 @@ class DevOpsEngine:
         from .privacy import scan_repository_privacy
 
         repo_diag = RepoScaffold.diagnose(self.root)
-        valid_chain, event_count, chain_msg = self.ledger.verify_audit_chain()
+        valid_chain, event_count, chain_msg = self.ledger.audit_chain_status()
         privacy_violations = scan_repository_privacy(self.root, self.cfg.privacy)
         evo = self.evolution.list_proposals()
         skill_list = self.skills.list_all()
