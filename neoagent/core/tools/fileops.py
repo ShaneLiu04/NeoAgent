@@ -31,11 +31,16 @@ def _resolve_safe(relative_path: str, must_exist: bool = False) -> Path:
     cfg = get_config()
     base = cfg.office_dir.resolve()
 
-    # Strip leading separators only. Leading dots are part of real names (``.env``, ``.gitignore``);
-    # ``..`` escapes are caught by the resolved-path confinement check below.
-    cleaned = relative_path.lstrip("/\\")
-
-    target = (base / cleaned).resolve()
+    # Absolute paths must be evaluated as-is. Stripping their leading separator would
+    # silently rewrite ``/etc/passwd`` into ``<workspace>/etc/passwd`` and bypass the
+    # confinement check. Leading dots stay intact (``.env``, ``.gitignore``); ``..``
+    # escapes are caught by the resolved-path check below.
+    candidate = Path(relative_path)
+    if candidate.is_absolute():
+        target = candidate.resolve()
+    else:
+        cleaned = relative_path.lstrip("/\\")
+        target = (base / cleaned).resolve()
 
     # Confinement check using resolved (dereferenced) paths.
     # Uses Path.is_relative_to() rather than str.startswith() to prevent
